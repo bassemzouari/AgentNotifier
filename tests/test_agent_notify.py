@@ -274,6 +274,54 @@ class NativePolicyTests(unittest.TestCase):
         m.native.handle("antigravity","Stop",x)
         m.native.handle("antigravity","Stop",x)
         self.assertEqual(self.deliver.call_count,1)
+    def test_delayed_codex_events_do_not_reopen_old_turn(self):
+        a=self.payload(turn="turn-one")
+        b=self.payload(turn="turn-two")
+        m.native.handle("codex","UserPromptSubmit",a)
+        m.native.handle("codex","Stop",a)
+        m.native.handle("codex","UserPromptSubmit",b)
+        m.native.handle("codex","UserPromptSubmit",a)  # late replay
+        m.native.handle("codex","Interrupt",a)
+        m.native.handle("codex","Stop",b)
+        m.native.handle("codex","Stop",a)  # late terminal replay
+        self.assertEqual(self.deliver.call_count,2)
+        with m.native.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM native_events").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT sequence FROM native_sessions").fetchone()[0],2)
+    def test_delayed_antigravity_terminal_event(self):
+        x={"conversationId":"fixture","executionNum":1,"fullyIdle":True,"terminationReason":"model_stop"}
+        m.native.handle("antigravity","Stop",x)
+        m.native.handle("antigravity","Stop",dict(x,executionNum=2))
+        m.native.handle("antigravity","Stop",x)
+        self.assertEqual(self.deliver.call_count,2)
+    def test_opencode_delayed_terminal_event_ignored(self):
+        a=self.payload(turn="one")
+        b=self.payload(turn="two")
+        m.native.handle("opencode","start",a)
+        m.native.handle("opencode","complete",a)
+        m.native.handle("opencode","start",b)
+        m.native.handle("opencode","turn_failed",a)
+        m.native.handle("opencode","complete",b)
+        self.assertEqual(self.deliver.call_count,2)
+        self.assertEqual([call.args[2] for call in self.deliver.call_args_list],
+                         ["turn_completed","turn_completed"])
+    def test_codex_terminal_binds_identity_after_idless_start(self):
+        x=self.payload()
+        m.native.handle("codex","UserPromptSubmit",x)
+        m.native.handle("codex","Stop",dict(x,turn_id="one"))
+        m.native.handle("codex","Stop",dict(x,turn_id="one"))
+        self.assertEqual(self.deliver.call_count,1)
+    def test_stable_turn_upgrade_seeds_retained_identity(self):
+        a=self.payload(turn="one")
+        b=self.payload(turn="two")
+        m.native.handle("codex","UserPromptSubmit",a)
+        m.native.handle("codex","Stop",a)
+        with m.native.connection() as db:
+            db.execute("DROP TABLE native_turn_ids")
+        m.native.handle("codex","UserPromptSubmit",b)
+        m.native.handle("codex","Stop",b)
+        m.native.handle("codex","Stop",a)
+        self.assertEqual(self.deliver.call_count,2)
     def test_diagnostic_classifier(self):
         for agent,args in [("codex",["--version"]),("claude",["--help"]),("opencode",["debug","paths"])]:
             self.assertTrue(m.routine_diagnostic(argparse.Namespace(agent=agent,args=args,mode="native")))

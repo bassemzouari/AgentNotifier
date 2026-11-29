@@ -15,6 +15,7 @@ ROOT=Path(__file__).resolve().parent.parent
 STATE_DIR = Path(os.environ.get("AGENT_NOTIFIER_STATE_DIR", str(ROOT / "notification-state"))).resolve()
 DB = STATE_DIR / "tasks.sqlite3"
 AGENTS={"codex","claude","copilot","opencode","antigravity"}
+STABLE_TURN_AGENTS={"codex","antigravity","opencode"}
 TERMINAL={"turn_completed","turn_failed","turn_stopped","cancelled","execution_timeout","authentication_required"}
 LABELS={"turn_completed":"Agent turn finished", "turn_failed":"Agent turn failed",
         "turn_stopped":"Agent turn stopped", "cancelled":"Agent reported cancellation",
@@ -38,6 +39,9 @@ def schema(db):
         session TEXT NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL,
         observed TEXT NOT NULL, delivery TEXT NOT NULL, duration REAL,
         PRIMARY KEY(session,turn,kind))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS native_turn_ids(
+        session TEXT NOT NULL, identity TEXT NOT NULL, sequence INTEGER NOT NULL,
+        PRIMARY KEY(session,identity))""")
 def policy_enabled(db,agent,session=None):
     schema(db)
     return not db.execute("""SELECT 1 FROM notification_preferences
@@ -87,7 +91,7 @@ def normalize(agent,event,x):
     turn=x.get("turn_id") or x.get("turnId")
     if agent=="antigravity":
         n=x.get("executionNum")
-        turn=str(n) if isinstance(n,int) and n>=0 else None
+        turn=str(n) if type(n) is int and n>=0 else None
     if agent=="opencode":
         turn=x.get("turn_id")
     token=digest(turn) if safe_id(turn) else None
@@ -131,6 +135,18 @@ def handle(agent,event,x):
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
         row=db.execute("SELECT * FROM native_sessions WHERE id=?",(sid,)).fetchone()
+        stable=agent in STABLE_TURN_AGENTS
+        if stable:
+            # Seed the currently retained identity when upgrading a v1 database.
+            # Older identities discarded by v1 cannot be reconstructed.
+            if row and row["token"] is not None:
+                db.execute("INSERT OR IGNORE INTO native_turn_ids VALUES(?,?,?)",
+                           (sid,row["token"],row["sequence"]))
+            if turn_identity is not None:
+                prior=db.execute("SELECT sequence FROM native_turn_ids WHERE session=? AND identity=?",
+                                 (sid,turn_identity)).fetchone()
+                if prior and (not row or prior["sequence"]!=row["sequence"]):
+                    return  # delayed event from an already observed older turn
         if kind=="start":
             if row and turn_identity is not None and row["token"]==turn_identity: return
             # A duplicate start without a token during an active turn is not a new turn.
@@ -141,6 +157,9 @@ def handle(agent,event,x):
                 project=excluded.project,sequence=excluded.sequence,token=excluded.token,
                 active=1,started=excluded.started,updated=excluded.updated""",
                 (sid,agent,project,sequence,turn_identity,stamp,stamp))
+            if stable and turn_identity is not None:
+                db.execute("INSERT OR IGNORE INTO native_turn_ids VALUES(?,?,?)",
+                           (sid,turn_identity,sequence))
             return
         # Codex and Antigravity have stable terminal identities even without a start hook.
         if not row or (not row["active"] and turn_identity is not None and turn_identity!=row["token"] and agent in ("codex","antigravity")):
@@ -152,7 +171,13 @@ def handle(agent,event,x):
                  active=1,started=NULL,updated=excluded.updated""",(sid,agent,project,sequence,turn_identity,stamp))
             row=db.execute("SELECT * FROM native_sessions WHERE id=?",(sid,)).fetchone()
         if not row["active"]: return
-        if agent=="codex" and turn_identity is not None and row["token"] not in (None,turn_identity): return
+        if stable and turn_identity is not None:
+            if row["token"] not in (None,turn_identity):
+                return
+            db.execute("INSERT OR IGNORE INTO native_turn_ids VALUES(?,?,?)",
+                       (sid,turn_identity,row["sequence"]))
+            if row["token"] is None:
+                db.execute("UPDATE native_sessions SET token=? WHERE id=?",(turn_identity,sid))
         # Use sequence as the common identity; a single terminal outcome closes it.
         turn=str(row["sequence"])
         terminal=kind in TERMINAL
