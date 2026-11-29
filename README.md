@@ -12,9 +12,11 @@ It does not change ChatGPT browser notification behavior.
 This repository extracts the working local implementation into an isolated,
 version-controlled checkout. The production installation is separate. The native configuration planner, versioned runtime and guarded migration have passed fixture and production acceptance on Windows. The portable Windows x64 ZIP is the recommended clean-install distribution for this private release candidate, not a stable release. See the remaining acceptance limits. Existing managed installations can stay on the accepted runtime when payloads are unchanged.
 
-Requirements: Windows 11, Python 3.12+, the Windows .NET Framework compiler and
-WinRT metadata. The core uses Python's standard library. Node.js and the relevant
-agent CLI are needed only for applicable agent execution paths.
+Portable installation: Windows 11 x64 and Python 3.12+ with the Windows
+.NET Framework/WinRT runtime components. Building from source additionally
+requires the Windows .NET Framework compiler and WinRT metadata. The core
+uses Python's standard library. Node.js, ACPX and agent CLIs are optional
+for their respective integrations.
 
 From the repository root in PowerShell:
 
@@ -62,3 +64,5 @@ For guarded adoption of an existing legacy installation, see [legacy migration](
 For the optional dedicated Windows sender, see [toast identity](docs/toast-identity.md).
 
 For the prebuilt portable ZIP, clean installation and staged upgrades, see [portable installation](docs/portable-installation.md).
+
+Maintainers: see docs/public-readiness.md in the source checkout.

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased - release hardening
+
+- Verify release ZIP inventory, bounded member types/sizes, hashes, committed source and version metadata before publication; add a CI packaging gate.
+- Record dependency, privacy, licensing and operational public-readiness gates.
+
 ## 0.6.0-rc.1 (2026-11-29)
 
 Private portable distribution candidate. Not a stable or public release.

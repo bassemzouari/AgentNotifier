@@ -1,0 +1,79 @@
+# Public release readiness
+
+Status: private development. No public release or license grant is authorized
+by this document. Review against the exact proposed public tag.
+
+## Evidence at the v0.6.0-rc.1 baseline
+
+- The 29-member release archive matched its trusted SHA-256, manifest, and
+  27 nonbinary source files in the tagged commit. The compiled helper was
+  verified by digest and actual Windows acceptance, not a reproducible-build
+  proof. No archive payload was executed by the new standalone verifier.
+- A targeted content scan covered 39 tracked files and 102 distinct historical
+  source/document/configuration objects reachable from 28 local commits.
+  No matches for the selected private workstation path, account literal,
+  machine-name, email-address or local-network patterns were found.
+- Gitleaks with all reachable refs reported no leaks (16 nonmerge commits
+  scanned). This is not proof that no sensitive data exists. The inspected
+  author identities used GitHub noreply addresses.
+- AST import inventory found only Python standard-library and project-local
+  imports. pyproject.toml declares no third-party Python dependencies.
+  This is not a vulnerability scan of external software.
+
+Before any public release, repeat the review on the intended public history,
+including commit messages, metadata, all reachable refs, binary assets and
+release attachments. Review repository issues, PRs and discussions as well.
+Do not publish private deployment logs, workstation configuration or backups.
+The owner's GitHub identity and commit history may become public even when
+private paths and secrets are absent.
+
+## Dependency and provenance inventory
+
+| Component | Role | Distribution |
+| --- | --- | --- |
+| Python 3.12+ standard library, SQLite | Core runtime and tooling | User installation, not bundled |
+| Windows .NET Framework and WinRT | Notification helper runtime | OS components, not bundled |
+| Windows Framework compiler and WinMD metadata | Build only | OS components, not bundled |
+| AgentNotifier Python, JavaScript and C# sources | Project code | Bundled allowlist |
+| Compiled WinRT helper | Notification delivery | Bundled, built from identified source |
+| Git and GitHub CLI | Maintainer operations | Not bundled |
+| GitHub Actions checkout and setup-python | CI | Pinned commit references, not bundled |
+| Node.js, ACPX and individual agent CLIs | Optional integrations | User-managed, not bundled |
+
+Optional provider authentication and permissions remain the user's responsibility.
+ACPX detached monitoring is specifically tested with protocol version 0.23.0;
+other versions are not asserted compatible. The build and CI environment and
+optional installed programs have their own terms and update requirements.
+No external provider binaries or credentials are redistributed by the ZIP.
+
+## License decision and source provenance
+
+A public release needs a deliberate license decision and confirmation that the
+maintainer has the rights to all included material. Candidate licenses for
+discussion include MIT and Apache-2.0; this document does not select either or
+authorize distribution under its terms. Review the initial imported baseline,
+subsequent AI-assisted contributions, external sample references, generated
+files and any copied/adapted code. Record source URLs, applicable terms and any
+required notices. A clean secret scan and standard-library-only imports are
+not a copyright or license clearance. No formal third-party notices inventory
+or rights clearance is claimed.
+
+## Release gate
+
+- Required: owner approval of license and publication scope; confirmed source
+  provenance, notices as applicable, final review of public repository data.
+- Required: independent source and artifact integrity check, release-version
+  metadata agreement, CI tests and portable ZIP build for the exact commit.
+- Required: accurately scoped compatibility and notification delivery claims.
+- Pending: Codex live acceptance (deferred), actual button click/banner,
+  logon/reboot recovery, arbitrary persistent-session cross-source correlation,
+  wider Windows and Python compatibility, safe installation decommissioning.
+- Pending: decide signing/provenance policy and distribution security; a hash
+  from the same release account is not independent publisher authentication.
+- Pending: define supported versions, security reporting/contact and update
+  policy before public stable release.
+
+Do not treat an optional feature's documented limitation as an acceptance pass.
+Keep production and test state separate. No automatic installation, registry
+changes, scheduling, uploads of local configuration or public visibility
+changes are performed by the release verifier.

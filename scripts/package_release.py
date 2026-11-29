@@ -7,10 +7,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zipfile
 
 import portable_install as portable
 import runtime_store as store
+import verify_release_archive as verifier
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,6 +31,9 @@ def package(version, output):
     if git("status", "--porcelain", "--untracked-files=all").strip():
         raise store.StoreError("Package a clean committed checkout")
     commit = git("rev-parse", "HEAD").decode().strip()
+    metadata = tomllib.loads(git("show", commit + ":pyproject.toml").decode("utf-8"))
+    if metadata["project"]["version"] != verifier.version_metadata(version):
+        raise store.StoreError("Release version differs from committed project metadata")
     with tempfile.TemporaryDirectory(prefix="agent-notifier-package-") as directory:
         source = Path(directory) / "bundle"
         source.mkdir()
@@ -55,6 +60,7 @@ def package(version, output):
                     entry.compress_type = zipfile.ZIP_DEFLATED
                     archive.writestr(entry, (source / name).read_bytes())
             digest = store.hash_file(temp)
+            verifier.verify(temp, digest, commit, ROOT)
             os.rename(temp, output)
         finally:
             if temp is not None and temp.exists():
