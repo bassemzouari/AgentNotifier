@@ -2,6 +2,8 @@
 
 ## Unreleased — v0.2.0 development
 
+- Add guarded legacy adoption with original runtime backups, verified SQLite snapshot, shared-state rollback release, and interrupted-cutover recovery.
+
 - Add a versioned runtime store, stable verified dispatchers, generation-guarded activation and rollback.
 - Verify shared-state continuity and hook replay deduplication across runtime switches in a disposable installation.
 
