@@ -53,3 +53,5 @@ Native hooks can be planned and configured with the explicit-target tool
 described in [native configuration](docs/native-configuration.md). Cloning,
 building, or testing never applies them. Do not configure a second observer
 for the same production agent.
+
+For isolated, versioned staging, activation and rollback, see [versioned runtime management](docs/versioned-runtime.md). This does not migrate an existing production installation.
