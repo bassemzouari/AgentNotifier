@@ -103,3 +103,40 @@ with a one-second watcher, the recovery preview found its expired observer, and
 batch recovery resumed the same request without resubmission. The interruption
 and completion notifications were confirmed in Windows history. The test-owned
 session was closed. 90 automated tests passed (25 queue-specific).
+
+
+## Scoped observer ownership
+
+Native wrapper launches and conservatively recognized ACPX exec launches now
+carry AGENT_NOTIFY_OWNER_TASK. Native hooks suppress external delivery only
+when the corresponding task is registered, its agent matches, it has not
+ended, and its monitor process identity is still live. They retain lifecycle
+evidence as suppressed-owner. An expired or unverifiable owner does not silence
+later native events. This is launch-lifetime ownership, not a security boundary
+or a proof of arbitrary native-turn/request identity.
+
+Persistent ACPX launches retain their existing suppression and mute policy
+pending exact per-request attribution. They never inherit a scoped one-shot
+owner identity. Explicit global AGENT_NOTIFY_MUTE is respected. Existing owners
+are not restarted or modified. The legacy flag lifetime problem for persistent
+owners remains unresolved; changing mute semantics would be a regression. Persistent
+cross-source duplicates are possible when independent hooks fire without exact
+request correlation. Do not suppress by cwd, time window, or session name.
+
+An authenticated Claude persistent ACPX probe exposed no agentSessionId and
+produced no observed native session changes. The probe-owned session was
+closed. A separate authenticated direct Claude wrapper with task-local hooks
+produced one Windows-history-confirmed wrapper completion and a native
+suppressed-owner record. Reusing the completed owner's identity in a synthetic
+later native turn restored history-confirmed native delivery. No global agent
+hook configuration was changed by these probes.
+
+
+Suppressed events are durably linked to their scoped task. Inspect recovery
+with `observer-recover TASK_ID`; `--apply` can settle a lost monitor only when
+both the recorded monitor and child identities are demonstrably gone. It emits
+at most one monitor_interrupted event, subject to the task's notification
+policy. The native event is evidence of a turn, not proof of process success;
+no original completion toast is replayed. Live or unverifiable owners are
+refused. History planning excludes scoped ownership evidence. There is no
+automatic scheduler, and ambiguous delivery claims are never retried.

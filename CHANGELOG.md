@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased - scoped observer ownership
+
+- Scope managed direct and recognized one-shot ACPX native-hook suppression to a live registered task and exact monitor process creation identity.
+- Retain suppressed lifecycle evidence and restore native delivery when a scoped owner expires.
+- Preserve existing persistent ACPX mute behavior; prevent inheritance of scoped one-shot owner IDs.
+- Link suppressed native events to their owner; add guarded explicit interruption recovery and protect scoped retention evidence.
+- Verify actual Claude wrapper/native ownership and expired-owner fallback. Persistent request-level deduplication remains unaccepted.
+
 ## Unreleased - recovery and retention planning
 
 - Add bounded queue-recover preview and opt-in batch journal recovery; protect live and unverifiable process owners.
