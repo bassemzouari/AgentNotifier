@@ -104,3 +104,14 @@ without losing database history. Fixture history and registry entries removed.
 No production sender switch. Fixed Windows settings action XML validated;
 actual click, visual banner, arbitrary task actions and broad OS compatibility
 remain unaccepted.
+
+## Portable distribution development acceptance
+
+An actual 29-file Git-derived ZIP was verified and installed in a disposable
+root with spaces. The prebuilt helper delivered a history-confirmed fixture
+notification. Bundled native configuration for four agents was applied and
+rolled back in an isolated home. A distinct synthetic version tested staging,
+activation and rollback while preserving the task identity; archival of the
+fully detached fixture preserved SQLite history. Independent Copilot review
+identified a verification-to-copy race; snapshot verification and regression
+tests address it. No production configuration, sender or schedule was changed.

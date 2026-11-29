@@ -40,7 +40,11 @@ From the extracted distribution:
     python scripts/portable_install.py --root $runtime install
     python "$runtime\bin\agent-notify.py" doctor
 
-Plan validates the manifest and actually executes a non-notifying helper preview.
+Plan validates the manifest, copies allowlisted bytes into a temporary snapshot,
+checks the copy against the same manifest, and executes a non-notifying helper
+preview from the snapshot. Installation and staging use that verified snapshot,
+not the mutable extracted directory. Same-user hostile processes are outside
+this integrity boundary.
 Install assembles a complete runtime in a sibling temporary directory and
 renames it into a new root without overwriting an existing path. No existing
 directory is adopted. A pre-existing installation with a different bootstrap

@@ -17,7 +17,8 @@ from runtime_store import (
 SOURCE = Path(__file__).resolve().parents[1]
 
 
-def initialize(root: Path):
+def initialize(root: Path, source: Path | None = None):
+    source = safe(SOURCE if source is None else source)
     root = safe(root)
     if root.exists():
         verify_root(root)
@@ -29,8 +30,8 @@ def initialize(root: Path):
         for directory in ("bin", "releases", "notification-state"):
             (temp / directory).mkdir()
         for name in BOOTSTRAP[:2]:
-            shutil.copyfile(SOURCE / "scripts/runtime_dispatch.py", temp / "bin" / name)
-        shutil.copyfile(SOURCE / "scripts/runtime_store.py", temp / "bin/_agent_runtime.py")
+            shutil.copyfile(source / "scripts/runtime_dispatch.py", temp / "bin" / name)
+        shutil.copyfile(source / "scripts/runtime_store.py", temp / "bin/_agent_runtime.py")
         atomic_json(temp / MARKER, {
             "format": 1,
             "bootstrap": {name: hash_file(temp / "bin" / name) for name in BOOTSTRAP},

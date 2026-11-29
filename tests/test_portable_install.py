@@ -97,6 +97,29 @@ class PortableTests(unittest.TestCase):
         self.assertFalse(self.root.exists())
         self.assertFalse(list(self.base.glob(".agent-notifier-portable-*")))
 
+    def test_modified_extracted_source_after_snapshot_cannot_enter_install(self):
+        expected = s.hash_file(self.source / "bin/agent-notify.py")
+        original = p.dependencies
+        def mutate(snapshot):
+            (self.source / "bin/agent-notify.py").write_text("changed after verification")
+            return original(snapshot)
+        with patch.object(p, "dependencies", side_effect=mutate):
+            self.install()
+        release = s.active_release(self.root)
+        self.assertEqual(s.hash_file(release / "bin/agent-notify.py"), expected)
+
+    def test_mutation_during_snapshot_copy_is_rejected(self):
+        original = shutil.copyfile
+        def mutate(source, dest, *args, **kwargs):
+            result = original(source, dest, *args, **kwargs)
+            if Path(source) == self.source / "bin/agent-notify.py":
+                Path(dest).write_text("changed bytes")
+            return result
+        with patch.object(p.shutil, "copyfile", side_effect=mutate):
+            with self.assertRaises(s.StoreError):
+                p.plan(self.root, self.source)
+        self.assertFalse(self.root.exists())
+
     def test_manifest_refuses_extra_or_missing_inventory(self):
         metadata = s.read_json(self.source / p.MANIFEST)
         metadata["files"]["private.db"] = "0"*64

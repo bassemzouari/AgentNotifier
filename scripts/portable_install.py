@@ -6,6 +6,7 @@ Verify the published archive digest before extraction or execution.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -82,13 +83,29 @@ def bootstrap_matches(root, source):
         raise store.StoreError("Bootstrap differs; explicit compatibility migration required")
 
 
-def plan(root, source=SOURCE):
-    root = store.safe(root)
+@contextmanager
+def verified_snapshot(source):
+    # Use one manifest and validate the copied bytes against it. A modification
+    # of the extracted tree after verification cannot silently enter staging.
+    # The temp directory is private to the current user, not an isolation
+    # boundary against other malicious processes running as that same user.
+    source = store.safe(source)
     manifest = verify_bundle(source)
-    dep = dependencies(source)
+    with tempfile.TemporaryDirectory(prefix="agent-notifier-verified-") as directory:
+        snapshot = Path(directory)
+        for name in FILES:
+            target = snapshot / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(store.safe(source / name), target)
+        store.validate_hashes(snapshot, FILES, manifest["files"])
+        yield snapshot, manifest
+
+
+def inspect(root, snapshot, manifest):
+    dep = dependencies(snapshot)
     if root.exists():
         store.verify_root(root)
-        bootstrap_matches(root, source)
+        bootstrap_matches(root, snapshot)
         state = manager.status(root)
         operation = "stage"
     else:
@@ -101,40 +118,40 @@ def plan(root, source=SOURCE):
             "external_configuration": "unchanged"}
 
 
+def plan(root, source=SOURCE):
+    root = store.safe(root)
+    with verified_snapshot(source) as (snapshot, manifest):
+        return inspect(root, snapshot, manifest)
+
+
 def install(root, source=SOURCE):
     root = store.safe(root)
-    source = store.safe(source)
-    proposal = plan(root, source)
-    if proposal["operation"] != "install":
-        raise store.StoreError("Install requires a new root; use stage for upgrades")
-    # Bootstrap must be the implementation from the verified bundle. This
-    # installer is executed from that bundle, not from an arbitrary checkout.
-    if source != SOURCE:
-        raise store.StoreError("Run the installer from the verified distribution")
-    temp = Path(tempfile.mkdtemp(prefix=".agent-notifier-portable-", dir=root.parent))
-    try:
-        candidate = temp / "runtime"
-        manager.initialize(candidate)
-        manager.stage(candidate, proposal["version"], source)
-        manager.activate(candidate, proposal["version"], 0)
-        bootstrap_matches(candidate, source)
-        store.active_release(candidate)
-        # Publish the fully staged installation atomically; never overwrite.
-        os.rename(candidate, root)
-    finally:
-        shutil.rmtree(temp)
-    return {"installed": True, "version": proposal["version"], "root": str(root)}
+    with verified_snapshot(source) as (snapshot, manifest):
+        proposal = inspect(root, snapshot, manifest)
+        if proposal["operation"] != "install":
+            raise store.StoreError("Install requires a new root; use stage for upgrades")
+        temp = Path(tempfile.mkdtemp(prefix=".agent-notifier-portable-", dir=root.parent))
+        try:
+            candidate = temp / "runtime"
+            manager.initialize(candidate, snapshot)
+            manager.stage(candidate, proposal["version"], snapshot)
+            manager.activate(candidate, proposal["version"], 0)
+            bootstrap_matches(candidate, snapshot)
+            store.active_release(candidate)
+            os.rename(candidate, root)
+        finally:
+            shutil.rmtree(temp)
+        return {"installed": True, "version": proposal["version"], "root": str(root)}
 
 
 def stage(root, source=SOURCE):
     root = store.safe(root)
-    source = store.safe(source)
-    proposal = plan(root, source)
-    if proposal["operation"] != "stage":
-        raise store.StoreError("No existing managed runtime; use install")
-    result = manager.stage(root, proposal["version"], source)
-    # Explicit activation is a separate generation-guarded operation.
-    return {**result, "activated": False, "current": store.pointer(root)["current"]}
+    with verified_snapshot(source) as (snapshot, manifest):
+        proposal = inspect(root, snapshot, manifest)
+        if proposal["operation"] != "stage":
+            raise store.StoreError("No existing managed runtime; use install")
+        result = manager.stage(root, proposal["version"], snapshot)
+        return {**result, "activated": False, "current": store.pointer(root)["current"]}
 
 
 def main():
