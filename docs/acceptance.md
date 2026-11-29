@@ -115,3 +115,14 @@ activation and rollback while preserving the task identity; archival of the
 fully detached fixture preserved SQLite history. Independent Copilot review
 identified a verification-to-copy race; snapshot verification and regression
 tests address it. No production configuration, sender or schedule was changed.
+
+## Private v0.6.0-rc.1 release scope
+
+127 local tests passed, with corrected snapshot-integrity tests and a
+second extracted-archive acceptance. Production currently uses the same
+notification-engine source as v0.5.0-dev.1; portable installation changes
+are tooling-only. A production version switch is not required for this
+release. Outstanding: live Codex acceptance, native persistent-session
+correlation, actual notification-button interaction and banners, actual
+logon/reboot triggers, broader Windows compatibility, destructive uninstall,
+code signing and public licensing review. Keep the repository private.
