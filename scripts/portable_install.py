@@ -23,7 +23,7 @@ import runtime_store as store
 SOURCE = Path(__file__).resolve().parents[1]
 MANIFEST = "distribution.json"
 # Exact allowlist, shared by packager and verifier. No local state/configuration.
-FILES = (
+LEGACY_FILES = (
     "README.md", "CHANGELOG.md", "SECURITY.md", "pyproject.toml",
     "adapters/hooks.json", "adapters/opencode.js.template",
     "bin/agent-notify.py", "bin/agent_notify_native.py", "bin/agent-toast.exe",
@@ -38,12 +38,27 @@ FILES = (
     "scripts/portable_install.py",
 )
 
+# New distributions carry the license and notice. The released v0.6 archive
+# remains independently verifiable under its original exact inventory.
+LEGAL_FILES = ("LICENSE", "NOTICE")
+FILES = LEGACY_FILES + LEGAL_FILES
+
+
+def archive_inventory(format_number, version):
+    if type(format_number) is not int:
+        raise store.StoreError("Invalid distribution format")
+    if format_number == 1 and version == "0.6.0-rc.1":
+        return LEGACY_FILES
+    if format_number == 2:
+        return FILES
+    raise store.StoreError("Unsupported distribution format or version")
+
 
 def verify_bundle(source: Path):
     source = store.safe(source)
     obj = store.read_json(source / MANIFEST)
     if (set(obj) != {"format", "version", "commit", "platform", "files"}
-            or type(obj["format"]) is not int or obj["format"] != 1
+            or type(obj["format"]) is not int or obj["format"] != 2
             or obj["platform"] != "windows-x64"
             or not isinstance(obj["commit"], str)
             or not re.fullmatch(r"[0-9a-f]{40}", obj["commit"])):
@@ -124,6 +139,25 @@ def plan(root, source=SOURCE):
         return inspect(root, snapshot, manifest)
 
 
+def preserve_legal(root, snapshot, manifest):
+    legal = store.safe(root / "legal")
+    legal.mkdir(exist_ok=True)
+    target = store.safe(legal / manifest["version"])
+    expected = {name: manifest["files"][name] for name in LEGAL_FILES}
+    if target.exists():
+        if {item.name for item in target.iterdir()} != set(LEGAL_FILES):
+            raise store.StoreError("Existing legal inventory differs")
+        store.validate_hashes(target, LEGAL_FILES, expected)
+        return
+    with tempfile.TemporaryDirectory(prefix=".legal-", dir=legal) as directory:
+        candidate = Path(directory) / "notices"
+        candidate.mkdir()
+        for name in LEGAL_FILES:
+            shutil.copyfile(snapshot / name, candidate / name)
+        store.validate_hashes(candidate, LEGAL_FILES, expected)
+        os.rename(candidate, target)
+
+
 def install(root, source=SOURCE):
     root = store.safe(root)
     with verified_snapshot(source) as (snapshot, manifest):
@@ -134,6 +168,7 @@ def install(root, source=SOURCE):
         try:
             candidate = temp / "runtime"
             manager.initialize(candidate, snapshot)
+            preserve_legal(candidate, snapshot, manifest)
             manager.stage(candidate, proposal["version"], snapshot)
             manager.activate(candidate, proposal["version"], 0)
             bootstrap_matches(candidate, snapshot)
@@ -150,6 +185,7 @@ def stage(root, source=SOURCE):
         proposal = inspect(root, snapshot, manifest)
         if proposal["operation"] != "stage":
             raise store.StoreError("No existing managed runtime; use install")
+        preserve_legal(root, snapshot, manifest)
         result = manager.stage(root, proposal["version"], snapshot)
         return {**result, "activated": False, "current": store.pointer(root)["current"]}
 

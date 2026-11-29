@@ -1,7 +1,8 @@
 # Public release readiness
 
-Status: private development. No public release or license grant is authorized
-by this document. Review against the exact proposed public tag.
+Status: private development. The owner confirmed redistribution rights and
+authorized MIT licensing on 2026-11-29. No public release is authorized.
+Review against the exact proposed public tag.
 
 ## Evidence at the v0.6.0-rc.1 baseline
 
@@ -56,10 +57,9 @@ No external provider binaries or credentials are redistributed by the ZIP.
 
 ## License decision and source provenance
 
-A public release needs a deliberate license decision and confirmation that the
-maintainer has the rights to all included material. Candidate licenses for
-discussion include MIT and Apache-2.0; this document does not select either or
-authorize distribution under its terms. Review the initial imported baseline,
+The owner confirmed redistribution rights and selected MIT. The next private
+release candidate carries LICENSE, NOTICE and SPDX metadata. The preliminary
+provenance review is not independent legal clearance. Review the initial imported baseline,
 subsequent AI-assisted contributions, external sample references, generated
 files and any copied/adapted code. Record source URLs, applicable terms and any
 required notices. A clean secret scan and standard-library-only imports are
@@ -67,8 +67,8 @@ not a copyright or license clearance. No formal third-party notices inventory
 or rights clearance is claimed.
 
 See [source provenance and licensing decision record](source-provenance.md)
-for the detailed source ledger, external references, recommended MIT license
-and owner approval gate.
+for the detailed source ledger, external references, selected MIT license
+and remaining publication gate.
 
 ## Compatibility expansion
 
@@ -85,8 +85,9 @@ Python versions are not operationally accepted.
 
 ## Release gate
 
-- Required: owner approval of license and publication scope; confirmed source
-  provenance, notices as applicable, final review of public repository data.
+- Owner confirmed redistribution rights and authorized MIT; license and notice
+  included in the candidate. Independent provenance/legal clearance is limited.
+- Required: separate public publication approval and final review of public repository data.
 - Required: independent source and artifact integrity check, release-version
   metadata agreement, CI tests and portable ZIP build for the exact commit.
 - Required: accurately scoped compatibility and notification delivery claims.

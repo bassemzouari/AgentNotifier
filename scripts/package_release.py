@@ -44,7 +44,7 @@ def package(version, output):
                 path.write_bytes(git("show", commit + ":" + name))
         subprocess.run([sys.executable, str(source / "scripts/build_toast.py")],
                        cwd=source, check=True, timeout=60)
-        metadata = {"format": 1, "version": version, "commit": commit,
+        metadata = {"format": 2, "version": version, "commit": commit,
                     "platform": "windows-x64",
                     "files": {name: store.hash_file(source / name) for name in portable.FILES}}
         store.atomic_json(source / portable.MANIFEST, metadata)

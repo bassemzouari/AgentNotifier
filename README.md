@@ -7,7 +7,7 @@ notifications, and maintains a small SQLite task/event store. Substantive coding
 tasks notify by default; routine diagnostics and explicitly muted tasks do not.
 It does not change ChatGPT browser notification behavior.
 
-## Private release candidate v0.6.0-rc.1
+## Private release candidate v0.7.0-rc.1
 
 This repository extracts the working local implementation into an isolated,
 version-controlled checkout. The production installation is separate. The native configuration planner, versioned runtime and guarded migration have passed fixture and production acceptance on Windows. The portable Windows x64 ZIP is the recommended clean-install distribution for this private release candidate, not a stable release. See the remaining acceptance limits. Existing managed installations can stay on the accepted runtime when payloads are unchanged.
@@ -70,3 +70,9 @@ For the optional dedicated Windows sender, see [toast identity](docs/toast-ident
 For the prebuilt portable ZIP, clean installation and staged upgrades, see [portable installation](docs/portable-installation.md).
 
 Maintainers: see docs/public-readiness.md in the source checkout.
+
+## License
+
+AgentNotifier is licensed under [MIT](LICENSE). Copyright (c) 2026 Bassem Zouari.
+See [NOTICE](NOTICE) for provenance and external integration information.
+The repository remains private; the license decision is not a public launch.
