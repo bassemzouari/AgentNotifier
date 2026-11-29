@@ -1,6 +1,6 @@
 # Source provenance and licensing decision record
 
-Status: private; preliminary review, not a license grant or rights clearance.
+Status: private; maintainer authorized MIT licensing on 2026-11-29 and confirmed redistribution rights. This records the owner's confirmation, not independent legal clearance.
 Reviewed 2026-11-29 against integrated release-hardening source 10a7f5f.
 
 ## Source ledger
@@ -46,9 +46,9 @@ header was identified by the targeted inspection. A whole-code similarity
 or independent rights clearance has not been completed. Do not declare
 "no third-party code" on the basis of this audit.
 
-## Proposed license
+## License decision
 
-Recommendation: MIT for project material the maintainer has authority to
+Selected: MIT for project material the maintainer has authority to
 license. It is a short permissive license that permits use, modification,
 redistribution and commercial use while requiring retention of the license
 and copyright notice. It fits a small, reusable developer utility.
@@ -61,9 +61,11 @@ Authoritative texts:
 - https://opensource.org/license/mit
 - https://www.apache.org/licenses/LICENSE-2.0.html
 
-No LICENSE file or SPDX license metadata has been added by this review.
-No license is selected on behalf of the maintainer. A GitHub repository
-license lookup at review time returned not found.
+The maintainer explicitly authorized MIT licensing and confirmed redistribution
+rights. The licensed v0.7.0-rc.1 candidate includes the standard MIT text,
+Copyright (c) 2026 Bassem Zouari, SPDX license metadata and NOTICE. The
+attribution matches the recorded baseline author. Previous published assets
+are preserved. Public visibility remains separately gated.
 
 ## Approval checklist
 
@@ -77,5 +79,5 @@ license lookup at review time returned not found.
 5. Review public metadata, issues, PRs, history and distribution assets before
    separately authorizing any change in repository visibility.
 
-Owner confirmation and license choice remain required. Nothing in this
-record authorizes external publication.
+Owner confirmation and license choice are recorded. Public publication
+remains unauthorized.

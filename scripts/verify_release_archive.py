@@ -54,11 +54,13 @@ def verify(archive, expected_digest, expected_commit=None, source_repo=None):
     digest = hashlib.sha256(raw).hexdigest()
     if digest != expected_digest.lower():
         raise ValueError("Archive digest mismatch")
-    expected = set(portable.FILES) | {portable.MANIFEST}
     with zipfile.ZipFile(io.BytesIO(raw)) as z:
         entries = z.infolist()
         names = [item.filename for item in entries]
-        if len(names) != len(expected) or set(names) != expected:
+        # Reject all unknown and duplicate names before reading the manifest.
+        allowed = set(portable.FILES) | {portable.MANIFEST}
+        if (len(names) != len(set(names)) or not set(names) <= allowed
+                or portable.MANIFEST not in names):
             raise ValueError("Archive inventory mismatch")
         if sum(item.file_size for item in entries) > MAX_TOTAL:
             raise ValueError("Expanded archive exceeds size limit")
@@ -72,7 +74,6 @@ def verify(archive, expected_digest, expected_commit=None, source_repo=None):
         manifest = unique_json(z.read(portable.MANIFEST))
         if (not isinstance(manifest, dict)
                 or set(manifest) != {"format","version","commit","platform","files"}
-                or type(manifest["format"]) is not int or manifest["format"] != 1
                 or manifest["platform"] != "windows-x64"
                 or not isinstance(manifest["commit"], str)
                 or not re.fullmatch(r"[0-9a-f]{40}", manifest["commit"])):
@@ -81,12 +82,16 @@ def verify(archive, expected_digest, expected_commit=None, source_repo=None):
         if not isinstance(version, str):
             raise ValueError("Invalid release version")
         normalized = version_metadata(version)
+        inventory = portable.archive_inventory(manifest["format"], version)
+        expected = set(inventory) | {portable.MANIFEST}
+        if set(names) != expected:
+            raise ValueError("Archive inventory mismatch")
         if expected_commit is not None and manifest["commit"] != expected_commit:
             raise ValueError("Source commit mismatch")
         files = manifest["files"]
-        if not isinstance(files, dict) or set(files) != set(portable.FILES):
+        if not isinstance(files, dict) or set(files) != set(inventory):
             raise ValueError("Manifest inventory mismatch")
-        for name in portable.FILES:
+        for name in inventory:
             content = z.read(name)
             if hashlib.sha256(content).hexdigest() != files[name]:
                 raise ValueError("Payload hash mismatch: " + name)
@@ -99,9 +104,15 @@ def verify(archive, expected_digest, expected_commit=None, source_repo=None):
         metadata = tomllib.loads(z.read("pyproject.toml").decode("utf-8"))
         if metadata["project"]["version"] != normalized:
             raise ValueError("Project and distribution versions differ")
+        if manifest["format"] == 2:
+            project = metadata["project"]
+            if project.get("license") != "MIT" or project.get("license-files") != list(portable.LEGAL_FILES):
+                raise ValueError("Missing MIT license metadata")
+            if not all(z.read(name).strip() for name in portable.LEGAL_FILES):
+                raise ValueError("Empty license or notice")
     return {"verified":True,"sha256":digest,"version":version,
             "commit":manifest["commit"],"members":len(entries),
-            "source_files_compared":len(portable.FILES)-1 if source_repo is not None else 0,
+            "source_files_compared":len(inventory)-1 if source_repo is not None else 0,
             "executed_archive_content":False}
 
 

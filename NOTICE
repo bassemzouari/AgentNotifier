@@ -1,0 +1,26 @@
+AgentNotifier
+Copyright (c) 2026 Bassem Zouari
+
+AgentNotifier project code is distributed under the MIT license in LICENSE.
+The maintainer confirmed redistribution rights and authorized this licensing
+on 2026-11-29. The grant applies to the project material in this version;
+previous release assets are not modified.
+
+Technical references:
+- Microsoft Windows notification registration sample, WindowsNotifications/
+  desktop-toasts (MIT-licensed upstream): see docs/source-provenance.md in
+  the source checkout. The sample is referenced for API behavior, not bundled
+  as a source file.
+- Microsoft Learn Windows API documentation: API/behavior references.
+
+Python, SQLite, Windows components, Node.js, ACPX, agent CLIs and GitHub
+Actions are separate software/services with their own terms. Their binaries
+and packages are not redistributed in this portable archive. The compiled
+AgentNotifier notification helper is built from the included project source.
+
+The preliminary provenance review found no identified vendored third-party
+source requiring an additional copied-code notice. This does not establish
+absence of all third-party code or independently certify legal ownership.
+Preserve applicable upstream notices if third-party material is added or
+identified later. Product names identify integrations and do not imply
+endorsement or affiliation.

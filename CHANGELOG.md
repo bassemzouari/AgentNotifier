@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased - release hardening
+## 0.7.0-rc.1 (2026-11-29)
+
+- Add the maintainer-authorized MIT license, attribution, SPDX metadata and NOTICE.
+- Include verified legal files in the new portable distribution and retain them across installation and upgrade.
+- Retain independent verification of the previously published v0.6.0-rc.1 archive.
+
+### Release hardening
 
 - Verify release ZIP inventory, bounded member types/sizes, hashes, committed source and version metadata before publication; add a CI packaging gate.
 - Record dependency, privacy, licensing and operational public-readiness gates.

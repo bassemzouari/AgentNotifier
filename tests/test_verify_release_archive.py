@@ -19,9 +19,9 @@ class VerifyArchiveTests(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory()
         self.path=Path(self.tmp.name)/"fixture.zip"
         self.files={name:b"fixture" for name in v.portable.FILES}
-        self.files["pyproject.toml"]=b'[project]\nversion = "0.6.0rc1"\n'
+        self.files["pyproject.toml"]=b'[project]\nversion = "0.7.0rc1"\nlicense = "MIT"\nlicense-files = ["LICENSE", "NOTICE"]\n'
         self.commit="a"*40
-        self.manifest={"format":1,"version":"0.6.0-rc.1","commit":self.commit,
+        self.manifest={"format":2,"version":"0.7.0-rc.1","commit":self.commit,
                        "platform":"windows-x64","files":{
                            n:hashlib.sha256(b).hexdigest() for n,b in self.files.items()}}
     def tearDown(self):
@@ -66,14 +66,14 @@ class VerifyArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             v.verify(self.path,self.build())
     def test_duplicate_manifest_key(self):
-        raw=json.dumps(self.manifest).replace('"format": 1','"format": 1, "format": 1')
+        raw=json.dumps(self.manifest).replace('"format": 2','"format": 2, "format": 2')
         with self.assertRaises(ValueError):
             v.verify(self.path,self.build(manifest_bytes=raw))
     def test_version_and_source_identity(self):
         digest=self.build()
         with self.assertRaises(ValueError):
             v.verify(self.path,digest,"b"*40)
-        self.manifest["version"]="0.7.0-rc.1"
+        self.manifest["version"]="0.8.0-rc.1"
         with self.assertRaises(ValueError):
             v.verify(self.path,self.build())
     def test_source_comparison_includes_every_nonbinary_member(self):
@@ -92,6 +92,23 @@ class VerifyArchiveTests(unittest.TestCase):
             v.verify(self.path,digest)
         with patch.object(v,"MAX_MEMBER",1),self.assertRaises(ValueError):
             v.verify(self.path,digest)
+    def test_previous_release_inventory_remains_supported(self):
+        for name in v.portable.LEGAL_FILES:
+            del self.files[name]
+        self.files["pyproject.toml"]=b'[project]\nversion = "0.6.0rc1"\n'
+        self.manifest.update(format=1,version="0.6.0-rc.1",
+                             files={n:hashlib.sha256(b).hexdigest() for n,b in self.files.items()})
+        self.assertTrue(v.verify(self.path,self.build())["verified"])
+        self.manifest["version"]="0.7.0-rc.1"
+        with self.assertRaises(ValueError):
+            v.verify(self.path,self.build())
+
+    def test_licensed_inventory_requires_both_legal_files(self):
+        del self.files["NOTICE"]
+        del self.manifest["files"]["NOTICE"]
+        with self.assertRaises(ValueError):
+            v.verify(self.path,self.build())
+
     def test_version_normalization(self):
         self.assertEqual(v.version_metadata("1.0.0"),"1.0.0")
         self.assertEqual(v.version_metadata("0.7.0-dev.2"),"0.7.0.dev2")

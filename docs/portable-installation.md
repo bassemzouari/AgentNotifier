@@ -12,7 +12,7 @@ authentication are required for their respective execution modes.
 From a clean, committed source checkout with the documented Windows compiler:
 
     New-Item -ItemType Directory -Force dist
-    python scripts/package_release.py --version 0.6.0-rc.1 --output dist/AgentNotifier-0.6.0-rc.1-win-x64.zip
+    python scripts/package_release.py --version 0.7.0-rc.1 --output dist/AgentNotifier-0.7.0-rc.1-win-x64.zip
 
 The packager reads an explicit allowlist from the exact Git commit and builds
 the helper in a fresh temporary source tree. The archive contains no runtime
@@ -26,7 +26,7 @@ Windows compiler output is not claimed.
 Obtain the expected archive SHA-256 from a trusted release channel independently
 of the archive. Compare it before extraction or execution:
 
-    Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.6.0-rc.1-win-x64.zip
+    Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.7.0-rc.1-win-x64.zip
 
 A separately trusted source checkout can additionally verify the archive's
 exact member inventory, hashes and source provenance without executing or
@@ -107,3 +107,12 @@ implemented. Preserve Windows notification preferences and history by default.
 
 The existing migrated production root is not a clean portable installation;
 do not attempt to uninstall it with this procedure.
+
+## Licensing and notices
+
+The licensed format-2 portable ZIP includes LICENSE and NOTICE. The installer
+retains verified copies in legal/VERSION under the installed root, including
+across upgrades and rollback. Keep these notices with copies of the project.
+The trusted standalone verifier retains support for the original format-1
+v0.6.0-rc.1 release inventory; use that release's own installer for its old
+archive. Do not overwrite or relabel previously published assets.

@@ -33,7 +33,7 @@ class PortableTests(unittest.TestCase):
 
     def seal(self, version):
         s.atomic_json(self.source / p.MANIFEST, {
-            "format": 1, "version": version, "commit": "a"*40,
+            "format": 2, "version": version, "commit": "a"*40,
             "platform": "windows-x64",
             "files": {name: s.hash_file(self.source / name) for name in p.FILES}})
 
@@ -66,6 +66,8 @@ class PortableTests(unittest.TestCase):
     def test_install_stage_activate_rollback_preserves_state(self):
         self.install()
         self.assertEqual(s.pointer(self.root)["current"], "0.6.0-dev.1")
+        for name in p.LEGAL_FILES:
+            self.assertEqual((self.root/"legal/0.6.0-dev.1"/name).read_bytes(), (self.source/name).read_bytes())
         launcher = self.root / "bin/agent-notify.py"
         proc = subprocess.run([sys.executable, str(launcher), "doctor"],
                               capture_output=True, text=True, timeout=20)
@@ -81,6 +83,26 @@ class PortableTests(unittest.TestCase):
         m.rollback(self.root, 2)
         self.assertEqual(s.pointer(self.root)["current"], "0.6.0-dev.1")
         self.assertEqual(db.read_bytes(), before)
+
+    def test_legal_notices_retained_on_upgrade_and_rollback(self):
+        self.install()
+        self.seal("0.6.0-dev.2")
+        p.stage(self.root, self.source)
+        m.activate(self.root, "0.6.0-dev.2", 1)
+        m.rollback(self.root, 2)
+        for version in ("0.6.0-dev.1", "0.6.0-dev.2"):
+            for name in p.LEGAL_FILES:
+                self.assertEqual((self.root/"legal"/version/name).read_bytes(),
+                                 (self.source/name).read_bytes())
+
+    def test_conflicting_legal_notice_not_overwritten(self):
+        self.install()
+        notice=self.root/"legal/0.6.0-dev.1/NOTICE"
+        notice.write_text("existing notice")
+        with self.assertRaises(s.StoreError):
+            p.stage(self.root,self.source)
+        self.assertEqual(notice.read_text(),"existing notice")
+        self.assertEqual(s.pointer(self.root)["generation"],1)
 
     def test_different_bootstrap_refused(self):
         self.install()
