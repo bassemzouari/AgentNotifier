@@ -7,10 +7,10 @@ notifications, and maintains a small SQLite task/event store. Substantive coding
 tasks notify by default; routine diagnostics and explicitly muted tasks do not.
 It does not change ChatGPT browser notification behavior.
 
-## Development baseline
+## Private release candidate v0.6.0-rc.1
 
 This repository extracts the working local implementation into an isolated,
-version-controlled checkout. The production installation is separate. The native configuration planner, versioned runtime and guarded migration have passed fixture and production acceptance on Windows. This is a release candidate, not a stable release; see the remaining acceptance limits.
+version-controlled checkout. The production installation is separate. The native configuration planner, versioned runtime and guarded migration have passed fixture and production acceptance on Windows. The portable Windows x64 ZIP is the recommended clean-install distribution for this private release candidate, not a stable release. See the remaining acceptance limits. Existing managed installations can stay on the accepted runtime when payloads are unchanged.
 
 Requirements: Windows 11, Python 3.12+, the Windows .NET Framework compiler and
 WinRT metadata. The core uses Python's standard library. Node.js and the relevant

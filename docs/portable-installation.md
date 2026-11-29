@@ -12,7 +12,7 @@ authentication are required for their respective execution modes.
 From a clean, committed source checkout with the documented Windows compiler:
 
     New-Item -ItemType Directory -Force dist
-    python scripts/package_release.py --version 0.6.0-dev.1 --output dist/AgentNotifier-0.6.0-dev.1-win-x64.zip
+    python scripts/package_release.py --version 0.6.0-rc.1 --output dist/AgentNotifier-0.6.0-rc.1-win-x64.zip
 
 The packager reads an explicit allowlist from the exact Git commit and builds
 the helper in a fresh temporary source tree. The archive contains no runtime
@@ -25,7 +25,7 @@ Windows compiler output is not claimed.
 Obtain the expected archive SHA-256 from a trusted release channel independently
 of the archive. Compare it before extraction or execution:
 
-    Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.6.0-dev.1-win-x64.zip
+    Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.6.0-rc.1-win-x64.zip
 
 Only extract a verified, trusted archive into a new, empty directory. The
 manifest detects damaged payloads, not publisher authenticity. No code-signing

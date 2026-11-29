@@ -1,24 +1,28 @@
 # Changelog
 
-## Unreleased - portable distribution
+## 0.6.0-rc.1 (2026-11-29)
+
+Private portable distribution candidate. Not a stable or public release.
+
+### portable distribution
 
 - Build an allowlisted checksummed Windows x64 distribution from a clean Git commit with a freshly compiled helper.
 - Add verified clean-root installation and non-activating upgrade staging, with optional integrations kept explicit.
 - Document safe decommissioning and independent archive digest verification; no destructive uninstaller.
 
-## Unreleased - dedicated Windows notification identity
+### dedicated Windows notification identity
 
 - Add opt-in per-user AgentNotifier sender, create-only registration and history-preserving disable.
 - Add fixed Windows notification-settings action, strict XML text handling and selected-sender diagnostics.
 - Verify actual wrapper/native delivery under an isolated identity; no production registration.
 
-## Unreleased - bounded recovery cycle
+### bounded recovery cycle
 
 - Add combined read-only recovery preview and explicit bounded apply for acknowledged queues and lost scoped observers.
 - Generate an unregistered per-user least-privilege Windows Task Scheduler definition with a console-free action.
 - Verify separate-process recovery and duplicate-free repeated cycle; actual scheduling remains opt-in.
 
-## Unreleased - scoped observer ownership
+### scoped observer ownership
 
 - Scope managed direct and recognized one-shot ACPX native-hook suppression to a live registered task and exact monitor process creation identity.
 - Retain suppressed lifecycle evidence and restore native delivery when a scoped owner expires.
@@ -26,14 +30,14 @@
 - Link suppressed native events to their owner; add guarded explicit interruption recovery and protect scoped retention evidence.
 - Verify actual Claude wrapper/native ownership and expired-owner fallback. Persistent request-level deduplication remains unaccepted.
 
-## Unreleased - recovery and retention planning
+### recovery and retention planning
 
 - Add bounded queue-recover preview and opt-in batch journal recovery; protect live and unverifiable process owners.
 - Expose unresolved toast-delivery claims independently of task completion.
 - Add read-only history-plan inventory, preserving queue and native deduplication evidence.
 - Verify live batch recovery on an authenticated Claude request without resubmission.
 
-## Unreleased - detached ACPX monitoring
+### detached ACPX monitoring
 
 - Add explicit named-session queue submission and detached request-correlated passive journal monitoring for ACPX 0.23.0.
 - Retain submission intent and acknowledgement receipt; allow exact-receipt recovery without resubmission.
