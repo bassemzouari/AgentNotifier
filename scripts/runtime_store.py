@@ -77,12 +77,25 @@ def validate_hashes(directory: Path, names, hashes):
             raise StoreError("Runtime integrity check failed: " + name)
 
 
-def verify_root(root: Path):
+def verify_root(root: Path, entry: str | None = None):
     root = safe(root)
     marker = read_json(root / MARKER)
     if set(marker) != {"format", "bootstrap"} or type(marker["format"]) is not int or marker["format"] != 1:
         raise StoreError("Unsupported runtime installation")
-    validate_hashes(root / "bin", BOOTSTRAP, marker["bootstrap"])
+    if entry is None:
+        validate_hashes(root / "bin", BOOTSTRAP, marker["bootstrap"])
+    else:
+        # A dispatcher executes only its own bootstrap and the helper.
+        # The other stable entrypoint may still be legacy during adoption.
+        if entry not in BOOTSTRAP[:2]:
+            raise StoreError("Invalid dispatcher entry")
+        inventory = marker["bootstrap"]
+        if not isinstance(inventory, dict) or set(inventory) != set(BOOTSTRAP):
+            raise StoreError("Invalid bootstrap inventory")
+        if any(not isinstance(v, str) or not HASH.fullmatch(v) for v in inventory.values()):
+            raise StoreError("Invalid bootstrap checksum")
+        names = (entry, "_agent_runtime.py")
+        validate_hashes(root / "bin", names, {n: inventory[n] for n in names})
     for name in ("releases", "notification-state"):
         if not safe(root / name).is_dir():
             raise StoreError("Incomplete installation")
@@ -122,8 +135,8 @@ def pointer(root: Path):
     return obj
 
 
-def active_release(root: Path):
-    root = verify_root(root)
+def active_release(root: Path, entry: str | None = None):
+    root = verify_root(root, entry)
     current = pointer(root)["current"]
     if current is None:
         raise StoreError("No runtime has been activated")

@@ -79,3 +79,5 @@ also exercised the actual compiled helper, SQLite state continuity, all
 five fixture hook registrations, activation and rollback, and native replay
 deduplication. The operational installation remained unchanged. These tests
 are not live authenticated-agent or production migration acceptance.
+
+During legacy adoption, each stable dispatcher validates its own launcher and shared helper; runtime-management operations still verify all bootstrap files. See legacy-migration.md for the bounded observer-compatible transition.

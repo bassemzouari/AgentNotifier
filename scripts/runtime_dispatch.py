@@ -38,7 +38,7 @@ def main():
     is_hook = entry == "agent_notify_native.py" and sys.argv[1:2] == ["hook"]
     try:
         store = load_store(root)
-        release = store.active_release(root)
+        release = store.active_release(root, entry)
     except Exception as exc:
         # Bootstrap or integrity failure must not block an observational hook.
         # Do not suppress errors from an actual selected runtime invocation.
@@ -56,5 +56,21 @@ def main():
     return 0
 
 
+def legacy_import():
+    root = Path(__file__).absolute().parent.parent
+    store = load_store(root)
+    store.verify_root(root, "agent_notify_native.py")
+    release, manifest = store.verify_release(root, "0.0.0-legacy")
+    payload = release / "bin/agent_notify_native.py"
+    source = payload.read_bytes()
+    if hashlib.sha256(source).hexdigest() != manifest["files"][payload.name]:
+        raise ValueError("Legacy import checksum mismatch")
+    # The original wrapper expects the native module API, not a CLI.
+    globals()["__file__"] = str(payload)
+    exec(compile(source, str(payload), "exec"), globals())
+
+
 if __name__ == "__main__":
     sys.exit(main())
+elif __name__ == "agent_notify_native":
+    legacy_import()

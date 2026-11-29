@@ -7,7 +7,7 @@ The installation root and both Python entry point paths stay unchanged.
 
 ## Maintenance boundary
 
-This is NOT a live migration. Close affected agent sessions normally, let
+The ordinary --quiescent mode is NOT a live migration. Close affected agent sessions normally, let
 wrapped tasks finish, stop new notification launches and coordinate all
 orchestrators before applying or recovering a migration. A zero count of
 unfinished task rows and active native turns is necessary but not sufficient:
@@ -103,3 +103,26 @@ Both pre- and post-migration task records remained accessible via the same
 database. No per-release state directory was created. Production was examined
 with the read-only planner and health command; production cutover has not
 been performed.
+
+## Keeping persistent application servers open
+
+The reviewed transition-compatible bootstrap also supports
+`apply --keep-servers` for this specific legacy installation. It checks
+the prepared bootstrap against the reviewed checkout and still requires no
+unfinished wrapped tasks or recorded active native turns at entry. Do not use
+it for arbitrary legacy implementations, incompatible database changes,
+or simultaneous configuration maintenance.
+
+The two launchers validate their own bootstrap and shared helper independently.
+Both old and new entry points continue selecting the legacy behavior during
+adoption, with one database. A legacy wrapper which imports the replaced native
+module receives the verified adapted legacy module, even after later activation.
+The manager itself still checks the entire bootstrap before activating a version.
+If an atomic replacement fails, inspect and resume; neither killing the
+persistent servers nor deleting the journal is necessary. A previous preparation
+with the older bootstrap cannot be used in this mode.
+
+This is not a guarantee of zero lost notifications under every possible Windows
+sharing failure, forced termination, or concurrent external edit. It preserves
+agent processes and avoids the previously identified mixed-bootstrap failure.
+Use the quiescent recovery mode only when its documented conditions hold.
