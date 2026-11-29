@@ -155,10 +155,9 @@ def atomic_json(path: Path, obj):
 
 
 @contextmanager
-def locked(root: Path):
+def file_lock(path: Path):
     import msvcrt
-    root = verify_root(root)
-    with safe(root / "install.lock").open("a+b") as stream:
+    with safe(path).open("a+b") as stream:
         stream.seek(0, os.SEEK_END)
         if stream.tell() == 0:
             stream.write(b"\0")
@@ -166,7 +165,13 @@ def locked(root: Path):
         stream.seek(0)
         msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
         try:
-            yield root
+            yield
         finally:
             stream.seek(0)
             msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+@contextmanager
+def locked(root: Path):
+    root = verify_root(root)
+    with file_lock(root / "install.lock"):
+        yield root

@@ -55,3 +55,5 @@ building, or testing never applies them. Do not configure a second observer
 for the same production agent.
 
 For isolated, versioned staging, activation and rollback, see [versioned runtime management](docs/versioned-runtime.md). This does not migrate an existing production installation.
+
+For guarded adoption of an existing legacy installation, see [legacy migration](docs/legacy-migration.md). A production maintenance window is required.
