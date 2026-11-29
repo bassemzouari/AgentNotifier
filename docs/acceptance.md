@@ -52,3 +52,13 @@ were closed. Independent review identified acknowledgement persistence
 and submission deadline defects; both corrected and regression-tested.
 Other adapters, pre-dispatch cancellation, reboot recovery and cross-source
 deduplication remain unaccepted.
+
+## Recovery and retention development acceptance
+
+90 local regression tests passed. A real authenticated Claude task with a
+one-second watcher was recovered by queue-recover from its exact acknowledged
+request; interruption and completion notifications were both history-confirmed,
+and the owned ACPX session was closed. Preview tests confirmed that active and
+unverifiable owners are not taken over and that no database is created by a
+preview. History planning is read-only. Cross-source suppression, scheduled
+automatic recovery and retention deletion remain unaccepted.

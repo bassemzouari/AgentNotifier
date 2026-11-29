@@ -1,5 +1,6 @@
 """Local default-enabled coding-agent lifecycle monitoring. No prompt/output persistence."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import queue as thread_queue
 import threading
@@ -556,6 +557,21 @@ def queue_register(a):
           "state":"queued","watcher_pid":worker.pid})
     return 0
 
+def queue_worker_state(pid,creation):
+    """Do not treat access denial or unverifiable identity as a dead owner."""
+    if pid == 0 and creation == "":
+        return "unowned"
+    if type(pid) is not int or pid <= 0 or not creation:
+        return "unknown"
+    try:
+        with Handle(pid) as worker:
+            return "live" if worker.creation == creation and worker.running() else "gone"
+    except OSError as exc:
+        # OpenProcess returns ERROR_INVALID_PARAMETER for a nonexistent PID.
+        # Other failures (including access denied) are not proof of death.
+        absent=(exc.errno==87 or getattr(exc,"winerror",None)==87) and "OpenProcess" in str(exc)
+        return "gone" if absent else "unknown"
+
 def queue_save_ack(tid,record,request,recovery=False):
     if not queue_identity(record) or not queue_identity(request):
         raise ValueError("Invalid acknowledgement identity")
@@ -566,7 +582,7 @@ def queue_save_ack(tid,record,request,recovery=False):
             raise ValueError("Acknowledgement does not match a pending submission")
         if row["request_id"] not in (None,request):
             raise ValueError("Acknowledgement cannot replace a recorded request")
-        if recovery and process_matches(row["worker_pid"],row["worker_creation"]):
+        if recovery and queue_worker_state(row["worker_pid"],row["worker_creation"]) not in ("gone","unowned"):
             raise ValueError("Submitter or watcher is still active")
         db.execute("UPDATE queued_requests SET request_id=? WHERE task_id=?",(request,tid))
         db.execute("UPDATE tasks SET state='queued',worker_pid=0,worker_creation='' WHERE id=?",(tid,))
@@ -578,7 +594,7 @@ def queue_claim(tid):
         if row is None: raise ValueError("Unknown acknowledged queue task")
         if row["ended"] is not None: return None
         if row["request_id"] is None: raise ValueError("No verified acknowledgement; do not resubmit")
-        if row["worker_pid"]!=os.getpid() and process_matches(row["worker_pid"],row["worker_creation"]):
+        if row["worker_pid"]!=os.getpid() and queue_worker_state(row["worker_pid"],row["worker_creation"]) not in ("gone","unowned"):
             return None
         db.execute("UPDATE tasks SET worker_pid=?,worker_creation=?,state='watching' WHERE id=?",
                    (os.getpid(),worker.creation,tid))
@@ -645,6 +661,110 @@ def queue_watch(a):
                 p.kill(); p.wait(timeout=5)
             if p.stdout: p.stdout.close()
 
+
+@contextmanager
+def read_connection():
+    """Read existing state without creating a database or upgrading its schema."""
+    db=sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=5)
+    db.row_factory=sqlite3.Row
+    try:
+        yield db
+    finally:
+        db.close()
+
+def queue_recovery_plan(limit):
+    if not 1<=limit<=100:
+        raise ValueError("Recovery limit out of range")
+    if not DB.exists():
+        return []
+    with read_connection() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='queued_requests'").fetchone():
+            return []
+        rows=db.execute("""SELECT t.id,t.state,t.worker_pid,t.worker_creation,q.request_id
+            FROM tasks t LEFT JOIN queued_requests q ON q.task_id=t.id
+            WHERE t.mode='acpx-queue' AND t.ended IS NULL
+            ORDER BY t.started,t.id""").fetchall()
+    result=[]
+    selected=0
+    for row in rows:
+        owner=queue_worker_state(row["worker_pid"],row["worker_creation"])
+        if row["request_id"] is None:
+            decision="missing_acknowledgement"
+        elif owner in ("live","unknown"):
+            decision="owner_"+owner
+        elif selected>=limit:
+            decision="deferred_limit"
+        else:
+            decision="recoverable"
+            selected+=1
+        result.append({"task_id":row["id"],"state":row["state"],"decision":decision})
+    return result
+
+def queue_recover(a):
+    if not 1<=a.watch_timeout<=86400 or not 1<=a.parallel<=4:
+        raise ValueError("Recovery timeout or concurrency out of range")
+    plan=queue_recovery_plan(a.limit)
+    if not a.apply:
+        emit({"mode":"preview","tasks":plan})
+        return 0
+    # All child processes invoke only queue-watch. The transaction in queue_claim
+    # arbitrates concurrent recovery calls; no prompt can be replayed here.
+    def observe(item):
+        tid=item["task_id"]
+        try:
+            child=subprocess.run([sys.executable,"-B",str(Path(__file__).resolve()),
+                                  "queue-watch",tid,"--watch-timeout",str(a.watch_timeout)],
+                                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL,
+                                 env=queue_environment(True),
+                                 creationflags=subprocess.CREATE_NO_WINDOW,
+                                 timeout=a.watch_timeout+90)
+            result=child.returncode
+        except (OSError,subprocess.TimeoutExpired):
+            result=None
+        with read_connection() as db:
+            row=db.execute("SELECT state,ended FROM tasks WHERE id=?",(tid,)).fetchone()
+            claimed=db.execute("SELECT 1 FROM events WHERE task_id=? AND delivery='claimed' LIMIT 1",(tid,)).fetchone()
+        return {"task_id":tid,"watcher_exit":result,
+                "state":row["state"] if row else "missing",
+                "ended":bool(row and row["ended"]),
+                "delivery_pending_or_unknown":bool(claimed)}
+    eligible=[item for item in plan if item["decision"]=="recoverable"]
+    with ThreadPoolExecutor(max_workers=a.parallel) as pool:
+        results=list(pool.map(observe,eligible))
+    emit({"mode":"apply","tasks":plan,"results":results})
+    terminal={"turn_completed","turn_failed","turn_stopped","cancelled"}
+    return 0 if all(r["watcher_exit"]==0 and r["ended"] and r["state"] in terminal
+                    and not r["delivery_pending_or_unknown"] for r in results) else 2
+
+def history_plan(a):
+    """Report retention candidates; preserve all deduplication and recovery evidence."""
+    if not 1<=a.days<=36500:
+        raise ValueError("Retention days out of range")
+    cutoff=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=a.days)).isoformat()
+    result={"mode":"preview","cutoff":cutoff,"eligible_tasks":0,"eligible_events":0,
+            "excluded_active_tasks":0,"excluded_unsettled_tasks":0,
+            "excluded_queue_tasks":0,"native_events_retained":0}
+    if DB.exists():
+        with read_connection() as db:
+            # Queue records remain permanent correlation evidence until an
+            # independently designed tombstone/archive protocol is available.
+            row=db.execute("""SELECT COUNT(*) AS tasks,
+                COALESCE(SUM((SELECT COUNT(*) FROM events e WHERE e.task_id=t.id)),0) AS events
+                FROM tasks t WHERE t.ended IS NOT NULL AND t.ended < ?
+                  AND t.mode!='acpx-queue'
+                  AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id)
+                  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.delivery NOT IN ('history-confirmed','muted'))""",
+                (cutoff,)).fetchone()
+            result.update(eligible_tasks=row["tasks"],eligible_events=row["events"])
+            result["excluded_active_tasks"]=db.execute("SELECT COUNT(*) FROM tasks WHERE ended IS NULL").fetchone()[0]
+            result["excluded_unsettled_tasks"]=db.execute("""SELECT COUNT(*) FROM tasks t WHERE ended IS NOT NULL AND ended < ?
+                AND mode!='acpx-queue' AND (NOT EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id)
+                OR EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.delivery NOT IN ('history-confirmed','muted')))""",(cutoff,)).fetchone()[0]
+            result["excluded_queue_tasks"]=db.execute("SELECT COUNT(*) FROM tasks WHERE mode='acpx-queue'").fetchone()[0]
+            result["native_events_retained"]=db.execute("SELECT COUNT(*) FROM native_events").fetchone()[0]
+    emit(result)
+    return 0
 
 def process_matches(pid,creation):
     if pid is None or creation is None:
@@ -728,6 +848,9 @@ def status(a):
                 d["observed_state"]=r["state"] if live else (
                     "monitor_lost_child_running" if child_live else "monitor_lost_outcome_unknown")
             d["events"] = [dict(x) for x in db.execute("SELECT kind,observed,delivery FROM events WHERE task_id=?",(r["id"],))]
+            # A terminal task can still be between delivery claim and the
+            # external side effect. A claimed record is never retried blindly.
+            d["delivery_pending_or_unknown"]=any(e["delivery"]=="claimed" for e in d["events"])
             end = dt.datetime.fromisoformat(r["ended"] or utc())
             d["duration_seconds"] = round((end-dt.datetime.fromisoformat(r["started"])).total_seconds(),2)
             result.append(d)
@@ -791,6 +914,15 @@ def main():
     w.add_argument("--record",help="Recover only from the original ACPX acknowledgement")
     w.add_argument("--request-id",help="Exact request ID from the original acknowledgement")
     w.set_defaults(fn=queue_watch)
+    recovery=sub.add_parser("queue-recover",help="Preview or recover acknowledged orphaned watchers; never resubmit")
+    recovery.add_argument("--apply",action="store_true")
+    recovery.add_argument("--limit",type=int,default=10)
+    recovery.add_argument("--parallel",type=int,default=2)
+    recovery.add_argument("--watch-timeout",type=int,default=300)
+    recovery.set_defaults(fn=queue_recover)
+    retention=sub.add_parser("history-plan",help="Read-only retention inventory; no deletion")
+    retention.add_argument("--days",type=int,default=90)
+    retention.set_defaults(fn=history_plan)
     h=sub.add_parser("hook"); h.set_defaults(fn=hook)
     d=sub.add_parser("doctor"); d.set_defaults(fn=doctor)
     ns=sub.add_parser("native-status"); ns.add_argument("--limit",type=int,default=30); ns.set_defaults(fn=native.status)

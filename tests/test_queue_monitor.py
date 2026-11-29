@@ -112,9 +112,9 @@ class QueueTests(unittest.TestCase):
         self.assertIsNone(self.row(tid)["ended"])
     def test_active_watcher_cannot_be_claimed_by_another_process(self):
         tid=self.task()
-        with patch.object(m,"process_matches",return_value=True), m.connection() as db:
+        with patch.object(m,"queue_worker_state",return_value="live"), m.connection() as db:
             db.execute("UPDATE tasks SET worker_pid=?,worker_creation='fixture' WHERE id=?",(os.getpid()+1000,tid))
-        with patch.object(m,"process_matches",return_value=True):
+        with patch.object(m,"queue_worker_state",return_value="live"):
             self.assertIsNone(m.queue_claim(tid))
         self.assertEqual(self.row(tid)["state"],"queued")
     def test_raw_journal_content_not_persisted(self):
@@ -178,7 +178,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(receipt["state"],"acknowledged_persistence_failed")
         tid=receipt["task_id"]
         self.assertIsNone(self.row(tid)["ended"])
-        with patch.object(m,"process_matches",return_value=False):
+        with patch.object(m,"queue_worker_state",return_value="gone"):
             m.queue_save_ack(tid,RECORD,REQUEST,recovery=True)
             with self.assertRaises(ValueError):
                 m.queue_save_ack(tid,RECORD,"wrong-request",recovery=True)
@@ -192,8 +192,124 @@ class QueueTests(unittest.TestCase):
         tid=m.new_task(a,"acpx-queue",(RECORD,"fixture-session"))
         with self.assertRaises(ValueError): m.queue_claim(tid)
         with self.assertRaises(ValueError): m.queue_save_ack(tid,"foreign",REQUEST,recovery=True)
-        with patch.object(m,"process_matches",return_value=True):
+        with patch.object(m,"queue_worker_state",return_value="live"):
             with self.assertRaises(ValueError): m.queue_save_ack(tid,RECORD,REQUEST,recovery=True)
+
+    def test_recovery_preview_no_database_creation(self):
+        self.assertFalse(m.DB.exists())
+        self.assertEqual(m.queue_recovery_plan(10),[])
+        self.assertFalse(m.DB.exists())
+
+    def test_recovery_plan_protects_active_and_unverifiable_owners(self):
+        tid=self.task()
+        a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.QUEUE_EVENTS)
+        missing=m.new_task(a,"acpx-queue",("record-other","fixture-session"))
+        with patch.object(m,"queue_worker_state",return_value="unknown"):
+            plan={r["task_id"]:r["decision"] for r in m.queue_recovery_plan(10)}
+        self.assertEqual(plan[tid],"owner_unknown")
+        self.assertEqual(plan[missing],"missing_acknowledgement")
+        with patch.object(m,"queue_worker_state",return_value="live"):
+            self.assertEqual(next(r for r in m.queue_recovery_plan(10) if r["task_id"]==tid)["decision"],"owner_live")
+
+    def test_recovery_preview_and_limit_preserve_database(self):
+        tid=self.task()
+        a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.QUEUE_EVENTS)
+        other=m.new_task(a,"acpx-queue",("record-other","fixture-session"))
+        m.queue_save_ack(other,"record-other","request-other")
+        before=m.DB.read_bytes()
+        plan=m.queue_recovery_plan(1)
+        self.assertEqual([r["decision"] for r in plan],["recoverable","deferred_limit"])
+        self.assertEqual(plan[0]["task_id"],tid)
+        self.assertEqual(m.DB.read_bytes(),before)
+
+    def test_unknown_worker_cannot_be_claimed_or_replaced(self):
+        tid=self.task()
+        with m.connection() as db:
+            db.execute("UPDATE tasks SET worker_pid=12345,worker_creation='unknown' WHERE id=?",(tid,))
+        with patch.object(m,"queue_worker_state",return_value="unknown"):
+            self.assertIsNone(m.queue_claim(tid))
+            with self.assertRaises(ValueError):
+                m.queue_save_ack(tid,RECORD,REQUEST,recovery=True)
+
+    def test_worker_identity_requires_positive_evidence(self):
+        self.assertEqual(m.queue_worker_state(0,""),"unowned")
+        self.assertEqual(m.queue_worker_state(0,"bad"),"unknown")
+        with patch.object(m,"Handle",side_effect=OSError(5,"OpenProcess")):
+            self.assertEqual(m.queue_worker_state(12345,"fixture"),"unknown")
+        with patch.object(m,"Handle",side_effect=OSError(87,"OpenProcess")):
+            self.assertEqual(m.queue_worker_state(12345,"fixture"),"gone")
+        with m.Handle(os.getpid()) as current:
+            self.assertEqual(m.queue_worker_state(os.getpid(),current.creation),"live")
+            self.assertEqual(m.queue_worker_state(os.getpid(),"other-creation"),"gone")
+
+    def test_batch_recovery_invokes_only_watch_and_reports_unsettled(self):
+        tid=self.task()
+        a=argparse.Namespace(apply=True,limit=10,parallel=2,watch_timeout=5)
+        output=[]
+        with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],0)) as run, patch.object(m,"emit",side_effect=output.append):
+            self.assertEqual(m.queue_recover(a),2)
+        self.assertEqual(run.call_count,1)
+        self.assertEqual(run.call_args.args[0][3:],["queue-watch",tid,"--watch-timeout","5"])
+        self.assertFalse(output[0]["results"][0]["ended"])
+        self.assertEqual(self.row(tid)["state"],"queued")
+
+    def test_batch_recovery_rejects_failed_watcher_even_when_terminal(self):
+        tid=self.task()
+        a=argparse.Namespace(apply=True,limit=10,parallel=1,watch_timeout=5)
+        def fail_after_terminal(*args,**kwargs):
+            m.event(tid,"turn_completed")
+            return subprocess.CompletedProcess([],1)
+        output=[]
+        with patch.object(m.subprocess,"run",side_effect=fail_after_terminal), patch.object(m,"emit",side_effect=output.append):
+            self.assertEqual(m.queue_recover(a),2)
+        self.assertTrue(output[0]["results"][0]["ended"])
+        self.assertEqual(output[0]["results"][0]["watcher_exit"],1)
+
+    def test_batch_recovery_reports_unsettled_delivery(self):
+        tid=self.task()
+        a=argparse.Namespace(apply=True,limit=10,parallel=1,watch_timeout=5)
+        def claimed_after_terminal(*args,**kwargs):
+            m.event(tid,"turn_completed")
+            with m.connection() as db:
+                db.execute("UPDATE events SET delivery='claimed' WHERE task_id=?",(tid,))
+            return subprocess.CompletedProcess([],0)
+        output=[]
+        with patch.object(m.subprocess,"run",side_effect=claimed_after_terminal), patch.object(m,"emit",side_effect=output.append):
+            self.assertEqual(m.queue_recover(a),2)
+        self.assertTrue(output[0]["results"][0]["delivery_pending_or_unknown"])
+
+    def test_history_plan_preserves_claimed_active_and_queue_records(self):
+        a=argparse.Namespace(agent="fixture",cwd=str(self.root),notify=False,events=m.DEFAULT_EVENTS)
+        settled=m.new_task(a,"native"); m.event(settled,"process_succeeded")
+        claimed=m.new_task(a,"native"); m.event(claimed,"process_succeeded")
+        uncertain=m.new_task(a,"native"); m.event(uncertain,"process_succeeded")
+        active=m.new_task(a,"native")
+        queued=self.task(); m.event(queued,"turn_completed")
+        with m.connection() as db:
+            db.execute("UPDATE tasks SET ended='2000-01-01T00:00:00+00:00' WHERE id IN (?,?,?,?)",(settled,claimed,uncertain,queued))
+            db.execute("UPDATE events SET delivery='claimed' WHERE task_id=?",(claimed,))
+            db.execute("UPDATE events SET delivery='delivery-unknown' WHERE task_id=?",(uncertain,))
+        before=m.DB.read_bytes()
+        result=[]
+        with patch.object(m,"emit",side_effect=result.append):
+            self.assertEqual(m.history_plan(argparse.Namespace(days=90)),0)
+        self.assertEqual(result[0]["eligible_tasks"],1)
+        self.assertEqual(result[0]["eligible_events"],1)
+        self.assertEqual(result[0]["excluded_active_tasks"],1)
+        self.assertEqual(result[0]["excluded_unsettled_tasks"],2)
+        self.assertEqual(result[0]["excluded_queue_tasks"],1)
+        self.assertEqual(m.DB.read_bytes(),before)
+
+    def test_status_distinguishes_terminal_and_unsettled_delivery(self):
+        tid=self.task()
+        m.event(tid,"turn_completed")
+        with m.connection() as db:
+            db.execute("UPDATE events SET delivery='claimed' WHERE task_id=?",(tid,))
+        output=[]
+        with patch.object(m,"emit",side_effect=output.append):
+            m.status(argparse.Namespace(id=tid,limit=30,active=False,monitored=False))
+        self.assertEqual(output[0][0]["state"],"turn_completed")
+        self.assertTrue(output[0][0]["delivery_pending_or_unknown"])
 
 if __name__=="__main__":
     unittest.main()

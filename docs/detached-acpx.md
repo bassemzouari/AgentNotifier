@@ -67,3 +67,39 @@ watcher expired, reported outcome_unknown, and the same request was resumed
 without resubmission. Both interruption and completion notifications were
 history-confirmed; replay after completion added no events. Owned session
 cleanup succeeded. All 80 regression tests passed (15 queue-specific).
+
+
+## Batch recovery and retention preview
+
+    python $n queue-recover
+    python $n queue-recover --apply --limit 10 --parallel 2 --watch-timeout 300
+    python $n history-plan --days 90
+
+The first command is a read-only inventory: it identifies acknowledged tasks
+whose watcher is demonstrably absent or whose process creation identity has
+changed. It refuses to take over a live or unverifiable owner, and will not
+guess a missing request identity. It does not create a database when none exists.
+The apply command observes existing requests only, with at most four concurrent
+watchers. Concurrent recovery commands still contend for the same transactional
+ownership claim. Its result reports terminal task state, watcher exit code, and unsettled
+delivery claims, not successful engineering work or guaranteed delivery.
+A nonzero watcher exit or unsettled claim makes recovery return nonzero. No scheduler or
+automatic logon/reboot task is installed.
+
+Status exposes delivery_pending_or_unknown for a claimed toast whose delivery
+result has not been persisted. This may mean an in-flight delivery or a claim
+left by an interrupted process; do not resend it blindly.
+
+The history plan is a read-only retention inventory, not deletion or archival.
+Active tasks, tasks with unconfirmed or missing delivery records, all queued request correlation records
+and all native event/turn identities are retained. A future retention operation
+must independently preserve deduplication evidence and provide verified recovery.
+Existing persistent owners can still have incompatible inherited hook state;
+exact native-to-ACPX identity mapping must be verified per adapter before
+cross-source suppression. No project-name or timestamp-based guessing is used.
+
+Live development acceptance: a real authenticated Claude request was submitted
+with a one-second watcher, the recovery preview found its expired observer, and
+batch recovery resumed the same request without resubmission. The interruption
+and completion notifications were confirmed in Windows history. The test-owned
+session was closed. 90 automated tests passed (25 queue-specific).
