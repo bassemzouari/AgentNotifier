@@ -18,7 +18,8 @@ The packager reads an explicit allowlist from the exact Git commit and builds
 the helper in a fresh temporary source tree. The archive contains no runtime
 database, agent settings, credentials, logs, backups, or user-specific registry
 configuration. Its manifest lists the source commit and SHA-256 of every
-included payload. The packager reports the archive SHA-256. Compilation is
+included payload. The packager checks version metadata and independently verifies archive contents
+against the commit before publication. It reports the archive SHA-256. Compilation is
 repeatable from the identified source, but bit-for-bit reproducibility of the
 Windows compiler output is not claimed.
 
@@ -26,6 +27,16 @@ Obtain the expected archive SHA-256 from a trusted release channel independently
 of the archive. Compare it before extraction or execution:
 
     Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.6.0-rc.1-win-x64.zip
+
+A separately trusted source checkout can additionally verify the archive's
+exact member inventory, hashes and source provenance without executing or
+extracting it (pass the expected SHA-256 and full source commit):
+
+    python scripts/verify_release_archive.py ARCHIVE --sha256 SHA256 --commit COMMIT --source-repo .
+
+The verifier compares nonbinary files to Git, not the compiled binary to
+its source; a trusted build and release channel remain necessary. Run the
+verifier from the trusted checkout, not an unverified archive.
 
 Only extract a verified, trusted archive into a new, empty directory. The
 manifest detects damaged payloads, not publisher authenticity. No code-signing

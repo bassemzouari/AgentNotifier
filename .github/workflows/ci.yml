@@ -20,3 +20,15 @@ jobs:
         run: python scripts/build_toast.py
       - name: Run isolated tests
         run: python -m unittest discover -s tests -v
+      - name: Verify release archive
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          if ($LASTEXITCODE -ne 0) { throw 'Version read failed' }
+          $version = $version -replace 'rc(\d+)$','-rc.$1' -replace '\.dev(\d+)$','-dev.$1'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $output = python scripts/package_release.py --version $version --output dist/ci-release.zip
+          if ($LASTEXITCODE -ne 0) { throw 'Package build failed' }
+          $package = $output | Select-Object -Last 1 | ConvertFrom-Json
+          python scripts/verify_release_archive.py dist/ci-release.zip --sha256 $package.sha256 --commit $package.commit --source-repo .
+          if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed' }

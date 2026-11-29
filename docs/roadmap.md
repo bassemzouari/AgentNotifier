@@ -8,6 +8,7 @@
 | v0.4.0 | Cross-source deduplication, recovery and retention |
 | v0.5.0 | Dedicated notification identity and safe actions |
 | v0.6.0 | Portable installation, upgrade and rollback |
+| v0.7.0 | Release hardening and public-readiness review |
 | v1.0.0 | Stable verified release |
 
 Keep changes in feature branches; use separate worktrees for concurrent agents.
