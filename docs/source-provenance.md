@@ -1,0 +1,81 @@
+# Source provenance and licensing decision record
+
+Status: private; preliminary review, not a license grant or rights clearance.
+Reviewed 2026-11-29 against integrated release-hardening source 10a7f5f.
+
+## Source ledger
+
+| Component | Repository evidence | Rights review |
+| --- | --- | --- |
+| Python wrapper and native observer | Imported in b23cff84, subsequently developed in this repository | Pre-Git origin needs maintainer confirmation |
+| OpenCode plugin template | Imported in b23cff84; uses Node built-in child_process and OpenCode hooks | Pre-Git origin needs maintainer confirmation |
+| C# WinRT helper and build script | Imported in b23cff84; helper revised in 40f9c13 | Pre-Git origin needs maintainer confirmation |
+| Runtime manager, migration, native configurator, queue monitoring, recovery, identity installer and distribution tooling | Added or extended in subsequent tracked commits | Review AI-assisted development and any externally sourced portions |
+| Tests, documentation, CI configuration | Tracked project additions and revisions | Check incorporated examples and notices before release |
+| agent-toast.exe | Generated locally from the tracked helper using OS compiler/references | Verify final artifact provenance; do not redistribute OS DLLs/metadata |
+
+The initial README describes extraction of an existing working local
+implementation. The original implementation predates the Git history. One
+GitHub noreply author identity appears in the inspected history; this does
+not establish legal ownership or third-party-code absence. The recorded Git
+history identifies when files entered the repository, not where every line
+originated.
+
+## External references reviewed
+
+- Microsoft notification registration sample, WindowsNotifications/desktop-toasts,
+  DesktopNotificationManagerCompat.cpp: the referenced upstream source bears
+  an MIT license header. It uses C++/WinRT desktop registration APIs. The
+  local C# helper and Python registry tooling use Windows APIs directly;
+  the sample is a documented technical reference, not a vendored source file.
+  Review any actually adapted portions before release and preserve required
+  upstream notices if present.
+  https://github.com/WindowsNotifications/desktop-toasts/blob/master/CPP-WINRT/DesktopToastsCppWinRtApp/DesktopNotificationManagerCompat.cpp
+- Microsoft Learn Win32 notification, registry/file security, XML action and
+  Settings URI references in the documentation: API and behavior references.
+  Review source-specific terms for copied examples; a documentation link alone
+  does not establish that a sample was copied or grant rights to other code.
+- GitHub Actions checkout/setup-python: pinned CI actions; not included as
+  dependencies in the portable archive. Node, ACPX and agent CLIs are invoked
+  as user-installed programs and not redistributed.
+- The ZIP includes project sources and the compiled project helper; it does
+  not include provider binaries, OS components or user configuration.
+
+No vendored third-party source directory or explicit third-party copyright
+header was identified by the targeted inspection. A whole-code similarity
+or independent rights clearance has not been completed. Do not declare
+"no third-party code" on the basis of this audit.
+
+## Proposed license
+
+Recommendation: MIT for project material the maintainer has authority to
+license. It is a short permissive license that permits use, modification,
+redistribution and commercial use while requiring retention of the license
+and copyright notice. It fits a small, reusable developer utility.
+
+Apache-2.0 is also permissive and offers an express contributor patent grant
+and patent-termination provision, with additional notice and redistribution
+requirements. Prefer it if an explicit patent framework is important.
+
+Authoritative texts:
+- https://opensource.org/license/mit
+- https://www.apache.org/licenses/LICENSE-2.0.html
+
+No LICENSE file or SPDX license metadata has been added by this review.
+No license is selected on behalf of the maintainer. A GitHub repository
+license lookup at review time returned not found.
+
+## Approval checklist
+
+1. Confirm ownership or permission to redistribute the imported baseline and
+   later contributions; identify any third-party code and required notices.
+2. Explicitly choose the license and copyright-holder attribution.
+3. Add the unmodified chosen license text, project metadata and any required
+   notices, and include them in the next version's portable archive.
+4. Validate the new archive inventory and verifier against the new version;
+   preserve the existing published release and its exact bytes.
+5. Review public metadata, issues, PRs, history and distribution assets before
+   separately authorizing any change in repository visibility.
+
+Owner confirmation and license choice remain required. Nothing in this
+record authorizes external publication.

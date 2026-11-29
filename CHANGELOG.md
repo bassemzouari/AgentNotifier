@@ -4,6 +4,7 @@
 
 - Verify release ZIP inventory, bounded member types/sizes, hashes, committed source and version metadata before publication; add a CI packaging gate.
 - Record dependency, privacy, licensing and operational public-readiness gates.
+- Record imported-baseline provenance and proposed license pending owner confirmation. Expand CI to Windows Server 2025 and Python 3.13.
 
 ## 0.6.0-rc.1 (2026-11-29)
 

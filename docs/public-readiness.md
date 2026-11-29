@@ -58,6 +58,21 @@ required notices. A clean secret scan and standard-library-only imports are
 not a copyright or license clearance. No formal third-party notices inventory
 or rights clearance is claimed.
 
+See [source provenance and licensing decision record](source-provenance.md)
+for the detailed source ledger, external references, recommended MIT license
+and owner approval gate.
+
+## Compatibility expansion
+
+CI now targets Windows Server 2022 with Python 3.12 and Windows Server 2025
+with Python 3.12 and 3.13. These are test targets, not accepted compatibility
+claims until results pass for the intended commit. The matrix runs helper
+compilation, the isolated regression suite and the archive packaging verifier.
+It does not prove interactive Windows 11 banners, logon behavior or native
+agent authentication. Windows 11 x64 with Python 3.12 remains the actual
+production-tested environment. ARM64, older Windows releases and other
+Python versions are not operationally accepted.
+
 ## Release gate
 
 - Required: owner approval of license and publication scope; confirmed source
