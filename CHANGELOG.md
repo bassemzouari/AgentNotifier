@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased - recovery and retention planning
+
+- Add bounded queue-recover preview and opt-in batch journal recovery; protect live and unverifiable process owners.
+- Expose unresolved toast-delivery claims independently of task completion.
+- Add read-only history-plan inventory, preserving queue and native deduplication evidence.
+- Verify live batch recovery on an authenticated Claude request without resubmission.
+
 ## Unreleased - detached ACPX monitoring
 
 - Add explicit named-session queue submission and detached request-correlated passive journal monitoring for ACPX 0.23.0.
