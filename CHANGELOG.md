@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased - detached ACPX monitoring
+
+- Add explicit named-session queue submission and detached request-correlated passive journal monitoring for ACPX 0.23.0.
+- Retain submission intent and acknowledgement receipt; allow exact-receipt recovery without resubmission.
+- Keep uncertain outcomes recoverable and distinguish terminal cancellation, failure and abnormal stop.
+- Verify two real detached Claude requests, each with one Windows-history-confirmed completion.
+
 ## 0.2.0-rc.1 (2026-11-29)
 
 - Add observer-compatible adoption that preserves notification handling between launcher replacements.

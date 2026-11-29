@@ -1,5 +1,9 @@
 """Local default-enabled coding-agent lifecycle monitoring. No prompt/output persistence."""
 import argparse
+import base64
+import queue as thread_queue
+import threading
+import time
 import ctypes as C
 from contextlib import contextmanager
 from ctypes import wintypes as W
@@ -64,6 +68,10 @@ def connection():
       CREATE TABLE IF NOT EXISTS hook_state(
         task_id TEXT PRIMARY KEY, turn_no INTEGER NOT NULL, next_only INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS queued_requests(
+        task_id TEXT PRIMARY KEY, record_id TEXT NOT NULL, request_id TEXT,
+        session_name TEXT NOT NULL, UNIQUE(record_id,request_id)
+      );
     """)
     native.schema(db)
     try:
@@ -116,12 +124,15 @@ class Handle:
             raise OSError(C.get_last_error(), "GetExitCodeProcess")
         return code.value
 
-def new_task(a, mode):
+def new_task(a, mode, queue_scope=None):
     tid = uuid.uuid4().hex
     with Handle(os.getpid()) as worker, connection() as db:
         db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (tid,a.agent,mode,str(Path(a.cwd).resolve()),utc(),None,"starting",
                     int(a.notify),a.events,None,None,os.getpid(),worker.creation,None))
+        if queue_scope is not None:
+            record,session=queue_scope
+            db.execute("INSERT INTO queued_requests VALUES(?,?,NULL,?)",(tid,record,session))
     return tid
 
 def mark_running(tid,pid,creation):
@@ -398,6 +409,243 @@ def run(a):
         emit({"task_id":tid,"state":"infrastructure_failure"},sys.stderr)
         return 1
 
+
+# ACPX 0.23.0 emits a record-bound request acknowledgement and a passive journal.
+# Pin its observed protocol, rather than guessing across future versions.
+QUEUE_EVENTS = "turn_completed,turn_failed,turn_stopped,cancelled,monitor_interrupted"
+QUEUE_PROTOCOL = "0.23.0"
+def queue_identity(value):
+    return isinstance(value,str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}",value) is not None
+
+def acpx_queue_command(agent,cwd):
+    entry=Path(exe("acpx.cmd")).parent/"node_modules/acpx/dist/cli.js"
+    package=json.loads((entry.parent.parent/"package.json").read_text(encoding="utf-8"))
+    if package.get("version")!=QUEUE_PROTOCOL or not entry.is_file():
+        raise ValueError("Unsupported ACPX queue/watch protocol version")
+    return [exe("node.exe"),str(entry),"--cwd",str(Path(cwd).resolve()),
+            "--format","json","--json-strict","--suppress-reads"]
+
+def queue_environment(notify):
+    env=os.environ.copy()
+    env.pop("AGENT_NOTIFY_TASK_ID",None)
+    env["AGENT_NOTIFY_WRAPPED"]="1"
+    if not notify: env["AGENT_NOTIFY_MUTE"]="1"
+    env["PYTHONDONTWRITEBYTECODE"]="1"
+    return env
+
+def queue_ack(output,record):
+    values=[]
+    for line in output.splitlines():
+        try: value=json.loads(line)
+        except ValueError: continue
+        if isinstance(value,dict) and value.get("action")=="prompt_queued":
+            values.append(value)
+    if len(values)!=1:
+        raise ValueError("Expected one ACPX queue acknowledgement")
+    value=values[0]
+    if value.get("acpxRecordId")!=record or not queue_identity(value.get("requestId")):
+        raise ValueError("Queue acknowledgement identity mismatch")
+    return value["requestId"]
+
+def queue_observation(value,record,request):
+    """Validate record scope and correlate exactly one request; no raw content stored."""
+    if not isinstance(value,dict) or value.get("type") not in ("message","turn_started","turn_result"):
+        raise ValueError("Unexpected journal event")
+    cursor=value.get("cursor")
+    if not isinstance(cursor,str) or len(cursor)>1024 or not re.fullmatch(r"[A-Za-z0-9_-]+",cursor):
+        raise ValueError("Invalid journal cursor")
+    try:
+        decoded=json.loads(base64.urlsafe_b64decode(cursor+"="*((-len(cursor))%4)))
+    except (ValueError,TypeError,UnicodeError) as exc:
+        raise ValueError("Invalid journal cursor") from exc
+    if (not isinstance(decoded,list) or len(decoded)!=2 or decoded[0]!=record
+            or type(decoded[1]) is not int or decoded[1]<0):
+        raise ValueError("Foreign or malformed journal cursor")
+    if value.get("requestId")!=request:
+        return None
+    kind=value["type"]
+    if kind=="turn_started": return "running"
+    if kind!="turn_result": return None
+    result=value.get("result")
+    if not isinstance(result,dict): raise ValueError("Malformed turn result")
+    status=result.get("status")
+    if status=="cancelled": return "cancelled"
+    if status=="failed":
+        error=result.get("error")
+        if isinstance(error,dict) and error.get("detailCode")=="WATCH_OUTCOME_UNKNOWN":
+            return "outcome_unknown"
+        return "turn_failed"
+    if status=="completed":
+        reason=result.get("stopReason")
+        if reason=="end_turn": return "turn_completed"
+        if reason=="cancelled": return "cancelled"
+        if reason in ("max_tokens","max_turn_requests","refusal"): return "turn_stopped"
+        return "outcome_unknown"
+    raise ValueError("Unknown turn result status")
+
+def queue_unknown(tid):
+    # Keep the row recoverable; a monitoring failure is not agent failure.
+    with connection() as db:
+        db.execute("UPDATE tasks SET state='outcome_unknown' WHERE id=? AND ended IS NULL",(tid,))
+    event(tid,"monitor_interrupted",final=False)
+
+def queue_register(a):
+    if not queue_identity(a.record) or not queue_identity(a.session):
+        raise ValueError("Explicit simple record and named session required")
+    path=Path(a.file).resolve(strict=True)
+    if not path.is_file(): raise ValueError("Prompt file must be a regular file")
+    if not 1<=a.watch_timeout<=86400 or not 1<=a.timeout<=86400:
+        raise ValueError("Timeout out of range")
+    a.notify=(a.agent!="fixture") if a.notify is None else a.notify
+    if os.environ.get("AGENT_NOTIFY_MUTE")=="1": a.notify=False
+    if a.events==DEFAULT_EVENTS: a.events=QUEUE_EVENTS
+    cmd=acpx_queue_command(a.agent,a.cwd)
+    # Explicit safe defaults; only a task-authorized policy file can override deny.
+    permission=["--deny-all"]
+    if a.permission_policy:
+        policy=Path(a.permission_policy).resolve(strict=True)
+        if not policy.is_file(): raise ValueError("Permission policy must be a file")
+        permission=["--permission-policy",str(policy)]
+    try:
+        scoped=subprocess.run([*cmd[:4],"--format","quiet",a.agent,"sessions","show",a.session],
+                              stdin=subprocess.DEVNULL,capture_output=True,text=True,
+                              encoding="utf-8",errors="replace",timeout=15,env=queue_environment(a.notify))
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("Session identity lookup timed out; no submission attempted") from exc
+    if scoped.returncode or scoped.stdout.strip()!=a.record:
+        raise ValueError("Named session does not match the exact cwd and record")
+    cmd += ["--auth-policy",a.auth_policy,*permission,"--no-fs","--no-terminal",
+            "--timeout",str(a.timeout),a.agent,"prompt","--session",a.session,
+            "--expect-record",a.record,"--no-wait","--file",str(path)]
+    tid=new_task(a,"acpx-queue",(a.record,a.session))
+    emit({"task_id":tid,"event":"submitting"},sys.stderr)
+    try:
+        result=subprocess.run(cmd,stdin=subprocess.DEVNULL,capture_output=True,text=True,
+                              encoding="utf-8",errors="replace",timeout=a.timeout+60,env=queue_environment(a.notify))
+        if result.returncode!=0:
+            raise ValueError("Submission not acknowledged")
+        request=queue_ack(result.stdout,a.record)
+    except (OSError,ValueError,subprocess.TimeoutExpired):
+        # No safe automatic retry, even when acknowledgement was lost.
+        emit({"task_id":tid,"state":"submission_outcome_unknown","retry_automatically":False})
+        event(tid,"monitor_interrupted")
+        return 1
+    receipt={"task_id":tid,"record_id":a.record,"request_id":request}
+    # Expose the exact acknowledgement before any subsequent persistence can fail.
+    emit({**receipt,"event":"acknowledged"},sys.stderr)
+    try:
+        queue_save_ack(tid,a.record,request)
+    except (OSError,ValueError,sqlite3.Error):
+        # The intent already exists. A verified acknowledgement can be restored
+        # through queue-watch without issuing a new prompt.
+        emit({**receipt,"state":"acknowledged_persistence_failed","retry_automatically":False})
+        try: queue_unknown(tid)
+        except (OSError,ValueError,sqlite3.Error): pass
+        return 1
+    try:
+        worker=subprocess.Popen([sys.executable,"-B",str(Path(__file__).resolve()),
+                                 "queue-watch",tid,"--watch-timeout",str(a.watch_timeout)],
+                                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                env=queue_environment(a.notify),
+                                creationflags=subprocess.DETACHED_PROCESS|subprocess.CREATE_NEW_PROCESS_GROUP)
+    except OSError:
+        queue_unknown(tid)
+        emit({"task_id":tid,"record_id":a.record,"request_id":request,"state":"queued_monitor_not_started"})
+        return 1
+    emit({"task_id":tid,"record_id":a.record,"request_id":request,
+          "state":"queued","watcher_pid":worker.pid})
+    return 0
+
+def queue_save_ack(tid,record,request,recovery=False):
+    if not queue_identity(record) or not queue_identity(request):
+        raise ValueError("Invalid acknowledgement identity")
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("SELECT t.*,q.record_id,q.request_id FROM tasks t JOIN queued_requests q ON q.task_id=t.id WHERE t.id=?",(tid,)).fetchone()
+        if row is None or row["mode"]!="acpx-queue" or row["ended"] is not None or row["record_id"]!=record:
+            raise ValueError("Acknowledgement does not match a pending submission")
+        if row["request_id"] not in (None,request):
+            raise ValueError("Acknowledgement cannot replace a recorded request")
+        if recovery and process_matches(row["worker_pid"],row["worker_creation"]):
+            raise ValueError("Submitter or watcher is still active")
+        db.execute("UPDATE queued_requests SET request_id=? WHERE task_id=?",(request,tid))
+        db.execute("UPDATE tasks SET state='queued',worker_pid=0,worker_creation='' WHERE id=?",(tid,))
+
+def queue_claim(tid):
+    with Handle(os.getpid()) as worker, connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("SELECT t.*,q.record_id,q.request_id,q.session_name FROM tasks t JOIN queued_requests q ON q.task_id=t.id WHERE t.id=?",(tid,)).fetchone()
+        if row is None: raise ValueError("Unknown acknowledged queue task")
+        if row["ended"] is not None: return None
+        if row["request_id"] is None: raise ValueError("No verified acknowledgement; do not resubmit")
+        if row["worker_pid"]!=os.getpid() and process_matches(row["worker_pid"],row["worker_creation"]):
+            return None
+        db.execute("UPDATE tasks SET worker_pid=?,worker_creation=?,state='watching' WHERE id=?",
+                   (os.getpid(),worker.creation,tid))
+        return dict(row)
+
+def queue_watch(a):
+    if not 1<=a.watch_timeout<=86400: raise ValueError("Watch timeout out of range")
+    record=getattr(a,"record",None)
+    request=getattr(a,"request_id",None)
+    if record is not None or request is not None:
+        if not record or not request:
+            raise ValueError("Recovery requires both exact acknowledgement IDs")
+        queue_save_ack(a.id,record,request,recovery=True)
+    row=queue_claim(a.id)
+    if row is None: return 0
+    p=None
+    stop=threading.Event()
+    try:
+        cmd=acpx_queue_command(row["agent"],row["project"])
+        cmd += [row["agent"],"sessions","watch","--name",row["session_name"]]
+        p=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                           creationflags=subprocess.CREATE_NO_WINDOW,env=queue_environment(bool(row["enabled"])))
+        # Bounded reader: don't accumulate arbitrarily long or unbounded raw output.
+        inbox=thread_queue.Queue(maxsize=16)
+        def put(item):
+            while not stop.is_set():
+                try: inbox.put(item,timeout=.1); return
+                except thread_queue.Full: pass
+        def read():
+            try:
+                while not stop.is_set():
+                    line=p.stdout.readline(4*1024*1024+1)
+                    if not line or len(line)>4*1024*1024: break
+                    put(line)
+            except OSError: pass
+            finally: put(None)
+        reader=threading.Thread(target=read,daemon=True)
+        reader.start()
+        deadline=time.monotonic()+a.watch_timeout
+        while time.monotonic()<deadline:
+            try: line=inbox.get(timeout=min(.5,max(.01,deadline-time.monotonic())))
+            except thread_queue.Empty: continue
+            if line is None: break
+            kind=queue_observation(json.loads(line),row["record_id"],row["request_id"])
+            if kind=="running":
+                with connection() as db:
+                    db.execute("UPDATE tasks SET state='running' WHERE id=? AND ended IS NULL",(a.id,))
+            elif kind=="outcome_unknown": break
+            elif kind:
+                event(a.id,kind)
+                return 0
+        queue_unknown(a.id)
+        return 2
+    except (OSError,ValueError,TypeError,sqlite3.Error,KeyboardInterrupt):
+        queue_unknown(a.id)
+        return 2
+    finally:
+        stop.set()
+        if p is not None:
+            # Only terminate our passive watcher, never the queue owner or agent.
+            if p.poll() is None: p.terminate()
+            try: p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill(); p.wait(timeout=5)
+            if p.stdout: p.stdout.close()
+
+
 def process_matches(pid,creation):
     if pid is None or creation is None:
         return False
@@ -470,6 +718,9 @@ def status(a):
         result = []
         for r in rows:
             d = dict(r)
+            if r["mode"]=="acpx-queue":
+                q=db.execute("SELECT record_id,request_id,session_name FROM queued_requests WHERE task_id=?",(r["id"],)).fetchone()
+                if q is not None: d["queue"]=dict(q)
             if r["ended"] is None:
                 live=process_matches(r["worker_pid"],r["worker_creation"])
                 child_live=process_matches(r["pid"],r["creation"])
@@ -526,6 +777,20 @@ def main():
     r.add_argument("--forward-output",action="store_true",help="Explicitly forward raw structured stdout (may contain private content)")
     r.add_argument("--turn-hooks",action="store_true",help="Per-invocation Claude hooks; no global settings change")
     r.add_argument("--next-turn",action="store_true",help="Disarm after the next Claude terminal turn hook")
+    q=sub.add_parser("queue"); common(q)
+    q.add_argument("--session",required=True)
+    q.add_argument("--record",required=True)
+    q.add_argument("--file",required=True)
+    q.add_argument("--auth-policy",choices=["fail","skip"],default="fail")
+    q.add_argument("--permission-policy")
+    q.add_argument("--timeout",type=int,default=3600)
+    q.add_argument("--watch-timeout",type=int,default=3600)
+    q.set_defaults(fn=queue_register)
+    w=sub.add_parser("queue-watch")
+    w.add_argument("id"); w.add_argument("--watch-timeout",type=int,default=3600)
+    w.add_argument("--record",help="Recover only from the original ACPX acknowledgement")
+    w.add_argument("--request-id",help="Exact request ID from the original acknowledgement")
+    w.set_defaults(fn=queue_watch)
     h=sub.add_parser("hook"); h.set_defaults(fn=hook)
     d=sub.add_parser("doctor"); d.set_defaults(fn=doctor)
     ns=sub.add_parser("native-status"); ns.add_argument("--limit",type=int,default=30); ns.set_defaults(fn=native.status)
