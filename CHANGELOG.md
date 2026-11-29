@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased - portable distribution
+
+- Build an allowlisted checksummed Windows x64 distribution from a clean Git commit with a freshly compiled helper.
+- Add verified clean-root installation and non-activating upgrade staging, with optional integrations kept explicit.
+- Document safe decommissioning and independent archive digest verification; no destructive uninstaller.
+
 ## Unreleased - dedicated Windows notification identity
 
 - Add opt-in per-user AgentNotifier sender, create-only registration and history-preserving disable.

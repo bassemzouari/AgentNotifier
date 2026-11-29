@@ -60,3 +60,5 @@ For isolated, versioned staging, activation and rollback, see [versioned runtime
 For guarded adoption of an existing legacy installation, see [legacy migration](docs/legacy-migration.md). Use the documented quiescent or verified observer-compatible mode as appropriate.
 
 For the optional dedicated Windows sender, see [toast identity](docs/toast-identity.md).
+
+For the prebuilt portable ZIP, clean installation and staged upgrades, see [portable installation](docs/portable-installation.md).

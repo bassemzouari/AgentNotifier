@@ -1,0 +1,98 @@
+# Portable Windows installation
+
+The distribution is a Windows x64 ZIP with an already compiled WinRT helper.
+It requires Python 3.12+ and the Windows runtime components used by that helper;
+it does not require a compiler, Git, administrator privileges, pip packages,
+Node.js, or any particular coding agent for basic local notifications.
+Node.js and ACPX are optional for ACPX monitoring. Agent CLIs and their existing
+authentication are required for their respective execution modes.
+
+## Build and verify
+
+From a clean, committed source checkout with the documented Windows compiler:
+
+    New-Item -ItemType Directory -Force dist
+    python scripts/package_release.py --version 0.6.0-dev.1 --output dist/AgentNotifier-0.6.0-dev.1-win-x64.zip
+
+The packager reads an explicit allowlist from the exact Git commit and builds
+the helper in a fresh temporary source tree. The archive contains no runtime
+database, agent settings, credentials, logs, backups, or user-specific registry
+configuration. Its manifest lists the source commit and SHA-256 of every
+included payload. The packager reports the archive SHA-256. Compilation is
+repeatable from the identified source, but bit-for-bit reproducibility of the
+Windows compiler output is not claimed.
+
+Obtain the expected archive SHA-256 from a trusted release channel independently
+of the archive. Compare it before extraction or execution:
+
+    Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.6.0-dev.1-win-x64.zip
+
+Only extract a verified, trusted archive into a new, empty directory. The
+manifest detects damaged payloads, not publisher authenticity. No code-signing
+or automatic network updates are implemented. Do not run an untrusted installer.
+
+## Install
+
+From the extracted distribution:
+
+    $runtime = "$env:LOCALAPPDATA\AgentNotifier"
+    python scripts/portable_install.py --root $runtime plan
+    python scripts/portable_install.py --root $runtime install
+    python "$runtime\bin\agent-notify.py" doctor
+
+Plan validates the manifest, copies allowlisted bytes into a temporary snapshot,
+checks the copy against the same manifest, and executes a non-notifying helper
+preview from the snapshot. Installation and staging use that verified snapshot,
+not the mutable extracted directory. Same-user hostile processes are outside
+this integrity boundary.
+Install assembles a complete runtime in a sibling temporary directory and
+renames it into a new root without overwriting an existing path. No existing
+directory is adopted. A pre-existing installation with a different bootstrap
+is refused. No hooks, registry keys, scheduler, PATH or services are changed.
+
+Configure native hooks explicitly only after examining the changes:
+
+    python scripts/configure_native.py plan --home "$HOME" --runtime $runtime --agent claude
+    python scripts/configure_native.py apply --home "$HOME" --runtime $runtime --agent claude
+
+Keep the transaction ID and backup directory for rollback. Do not configure a
+second observer for an already configured agent. Codex hook trust remains a
+separate official client operation. Dedicated sender and automatic recovery
+are separate optional operations; see their documentation.
+
+## Upgrade and rollback
+
+From a newly extracted verified bundle:
+
+    python scripts/portable_install.py --root $runtime plan
+    python scripts/portable_install.py --root $runtime stage
+    python scripts/runtime_manager.py --root $runtime status
+
+Stage verifies the incoming payload and the existing bootstrap, and does not
+activate it. Use the inspected current generation:
+
+    python scripts/runtime_manager.py --root $runtime activate VERSION --expect-generation N
+    python "$runtime\bin\agent-notify.py" doctor
+
+If acceptance fails, inspect the new generation and use the documented
+generation-guarded rollback. Back up live state with SQLite's online backup API
+before consequential upgrades. Never replace a live database with an old
+snapshot as part of ordinary runtime rollback. Compatibility of future database
+schema changes must be assessed separately. No automatic bootstrap replacement.
+
+## Decommissioning
+
+Automatic destructive uninstallation is deliberately not provided. External
+hook references, active pinned processes, recovery tasks and per-user sender
+registrations may outlive the runtime. Roll back this installation's recorded
+native configuration transactions, disable its dedicated sender if enabled,
+and remove or disable only its verified scheduled task if registered and
+authorized. Stop submitting new tasks and verify existing observers and native
+turns have settled. Inspect external references and preserve the database and
+configuration backups. Only then archive the dedicated installation directory
+to a separate location; do not remove shared roots such as ~/.agents or
+unrelated directories. Full removal of the Windows sender registration is not
+implemented. Preserve Windows notification preferences and history by default.
+
+The existing migrated production root is not a clean portable installation;
+do not attempt to uninstall it with this procedure.
