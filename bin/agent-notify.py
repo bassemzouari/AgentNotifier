@@ -714,7 +714,25 @@ def read_connection():
     finally:
         db.close()
 
-def queue_recovery_inventory(db,limit):
+def recovery_delay(attempts):
+    # 15 minutes, doubling to a maximum of 2 hours. This is a passive
+    # observer retry delay, not a prompt or notification retry.
+    return min(7200,900*2**min(3,max(0,attempts-1)))
+
+
+def recovery_eligible_at(stamp,attempts):
+    if not stamp or not attempts:
+        return None
+    previous=dt.datetime.fromisoformat(stamp)
+    if previous.tzinfo is None:
+        raise ValueError("Recovery timestamp lacks timezone")
+    # Preserve the recorded deadline. The planner exposes large backwards
+    # clock jumps; manual queue-recover can bypass the delay explicitly.
+    return previous+dt.timedelta(seconds=recovery_delay(attempts))
+
+
+def queue_recovery_inventory(db,limit,backoff=False):
+    now=dt.datetime.now(dt.timezone.utc)
     tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not {"tasks","queued_requests"}<=tables:
         return []
@@ -734,6 +752,9 @@ def queue_recovery_inventory(db,limit):
             decision="missing_acknowledgement"
         elif owner not in ("gone","unowned"):
             decision="owner_"+owner
+        elif backoff and row["attempts"] and (eligible:=recovery_eligible_at(
+                row["selected_at"],row["attempts"])) is not None and eligible>now:
+            decision="deferred_clock" if eligible-now>dt.timedelta(hours=2) else "deferred_cooldown"
         elif selected>=limit:
             decision="deferred_limit"
         else:
@@ -742,17 +763,19 @@ def queue_recovery_inventory(db,limit):
         result.append({"task_id":row["id"],"state":row["state"],"decision":decision,
                        "recovery_attempts":row["attempts"] or 0,
                        "last_selected_at":row["selected_at"],"last_recovery_outcome":row["outcome"]})
+        if backoff and row["attempts"]:
+            result[-1]["eligible_at"]=recovery_eligible_at(row["selected_at"],row["attempts"]).isoformat()
     return result
 
 
-def queue_recovery_plan(limit, reserve=False):
+def queue_recovery_plan(limit, reserve=False, backoff=False):
     """Preview without writes; reserve selected attempts before passive observation."""
     if not 1<=limit<=100:
         raise ValueError("Recovery limit out of range")
     if not DB.exists():
         return []
     with read_connection() as db:
-        plan=queue_recovery_inventory(db,limit)
+        plan=queue_recovery_inventory(db,limit,backoff)
     if not reserve or not any(r["decision"]=="recoverable" for r in plan):
         return plan
     # Recompute under the same writer transaction that records selection.
@@ -764,7 +787,7 @@ def queue_recovery_plan(limit, reserve=False):
             task_id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL UNIQUE,
             attempts INTEGER NOT NULL, selected_at TEXT NOT NULL,
             outcome TEXT NOT NULL)""")
-        plan=queue_recovery_inventory(db,limit)
+        plan=queue_recovery_inventory(db,limit,backoff)
         ordinal=db.execute("SELECT COALESCE(MAX(ordinal),0) FROM queue_recovery_attempts").fetchone()[0]
         for item in plan:
             if item["decision"]!="recoverable": continue
@@ -777,6 +800,8 @@ def queue_recovery_plan(limit, reserve=False):
                 (item["task_id"],ordinal,stamp))
             item.update(recovery_attempts=item["recovery_attempts"]+1,last_selected_at=stamp,
                         last_recovery_outcome="selected",attempt_ordinal=ordinal)
+            if backoff:
+                item["eligible_at"]=recovery_eligible_at(stamp,item["recovery_attempts"]).isoformat()
     return plan
 
 
@@ -893,38 +918,105 @@ def observer_recovery_plan(limit):
             result.append({"task_id":row["id"],"state":row["state"],"decision":decision})
     return result
 
+def cycle_begin():
+    # A single bounded summary, not an ever-growing execution log.
+    # No task paths, prompts, raw journal events, or exception text.
+    with Handle(os.getpid()) as worker, connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS recovery_cycle_status(
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            cycle_id TEXT NOT NULL, started TEXT NOT NULL, finished TEXT,
+            worker_pid INTEGER NOT NULL, worker_creation TEXT NOT NULL,
+            status TEXT NOT NULL, summary TEXT NOT NULL)""")
+        row=db.execute("SELECT * FROM recovery_cycle_status WHERE singleton=1").fetchone()
+        if row and row["status"]=="running" and queue_worker_state(
+                row["worker_pid"],row["worker_creation"])!="gone":
+            return None
+        cid=uuid.uuid4().hex
+        db.execute("""INSERT OR REPLACE INTO recovery_cycle_status
+            VALUES(1,?,?,NULL,?,?,'running','{}')""",(cid,utc(),os.getpid(),worker.creation))
+        return cid
+
+
+def cycle_finish(cid,status,result):
+    summary={}
+    for name in ("queued","scoped"):
+        counts={}
+        for item in result.get(name,[]):
+            key=item["decision"]
+            counts[key]=counts.get(key,0)+1
+        summary[name]=counts
+    for name in ("queued_results","scoped_results"):
+        rows=result.get(name,[])
+        summary[name]={"total":len(rows),"ended":sum(bool(r["ended"]) for r in rows),
+                       "unconfirmed":sum(bool(r["delivery_pending_or_unknown"]) for r in rows)}
+    with connection() as db:
+        db.execute("""UPDATE recovery_cycle_status SET finished=?,status=?,summary=?
+            WHERE singleton=1 AND cycle_id=?""",(utc(),status,json.dumps(summary),cid))
+
+
+def recovery_health(a):
+    result={"last_cycle":None}
+    if DB.exists():
+        with read_connection() as db:
+            exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='recovery_cycle_status'").fetchone()
+            row=db.execute("SELECT * FROM recovery_cycle_status WHERE singleton=1").fetchone() if exists else None
+            if row:
+                status=row["status"]
+                if status=="running":
+                    owner=queue_worker_state(row["worker_pid"],row["worker_creation"])
+                    status="interrupted" if owner=="gone" else "running" if owner=="live" else "owner_unknown"
+                result["last_cycle"]={"cycle_id":row["cycle_id"],"started":row["started"],
+                    "finished":row["finished"],"status":status,"summary":json.loads(row["summary"])}
+    emit(result)
+    return 0
+
+
 def recovery_cycle(a):
-    # Bounded, one-shot entry point for a separately authorized scheduler.
-    # Each class has its own limit so a long queue cannot starve lost owners.
     if not 1<=a.limit<=4 or not 1<=a.watch_timeout<=120 or not 1<=a.parallel<=2:
         raise ValueError("Recovery cycle bounds exceeded")
-    queued=queue_recovery_plan(a.limit)
+    queued=queue_recovery_plan(a.limit,backoff=True)
     scoped=observer_recovery_plan(a.limit)
     result={"mode":"apply" if a.apply else "preview","queued":queued,"scoped":scoped}
     if not a.apply:
         emit(result)
         return 0
-    scoped_results=[]
-    for item in scoped:
-        if item["decision"]!="recoverable_interruption": continue
-        tid=item["task_id"]
-        claimed=event(tid,"monitor_interrupted",guard=lambda db,row:
-                      observer_recovery_decision(db,row)=="recoverable_interruption")
-        with read_connection() as db:
-            row=db.execute("SELECT state,ended FROM tasks WHERE id=?",(tid,)).fetchone()
-            unresolved=db.execute("SELECT 1 FROM events WHERE task_id=? AND delivery='claimed' LIMIT 1",(tid,)).fetchone()
-        scoped_results.append({"task_id":tid,"claimed_interruption":bool(claimed),
-                              "state":row["state"] if row else "missing",
-                              "ended":bool(row and row["ended"]),
-                              "delivery_pending_or_unknown":bool(unresolved)})
-    queued=queue_recovery_plan(a.limit,reserve=True)
-    result["queued"]=queued
-    queued_results=apply_queue_recovery(queued,a.watch_timeout,a.parallel)
-    result.update(scoped_results=scoped_results,queued_results=queued_results)
-    emit(result)
-    # Zero means the selected recovery actions settled; not agent success.
-    return 0 if queue_recovery_settled(queued_results) and all(
-        r["ended"] and not r["delivery_pending_or_unknown"] for r in scoped_results) else 2
+    cid=cycle_begin()
+    if cid is None:
+        emit({**result,"cycle_status":"already_running_or_unknown"})
+        return 2
+    result["cycle_id"]=cid
+    try:
+        # Recompute after taking the cycle claim.
+        result["scoped"]=scoped=observer_recovery_plan(a.limit)
+        scoped_results=[]
+        for item in scoped:
+            if item["decision"]!="recoverable_interruption": continue
+            tid=item["task_id"]
+            claimed=event(tid,"monitor_interrupted",guard=lambda db,row:
+                          observer_recovery_decision(db,row)=="recoverable_interruption")
+            with read_connection() as db:
+                row=db.execute("SELECT state,ended FROM tasks WHERE id=?",(tid,)).fetchone()
+                unresolved=db.execute("SELECT 1 FROM events WHERE task_id=? AND delivery='claimed' LIMIT 1",(tid,)).fetchone()
+            scoped_results.append({"task_id":tid,"claimed_interruption":bool(claimed),
+                                  "state":row["state"] if row else "missing",
+                                  "ended":bool(row and row["ended"]),
+                                  "delivery_pending_or_unknown":bool(unresolved)})
+        result["scoped_results"]=scoped_results
+        queued=queue_recovery_plan(a.limit,reserve=True,backoff=True)
+        result["queued"]=queued
+        queued_results=apply_queue_recovery(queued,a.watch_timeout,a.parallel)
+        result["queued_results"]=queued_results
+        ok=queue_recovery_settled(queued_results) and all(
+            r["ended"] and not r["delivery_pending_or_unknown"] for r in scoped_results)
+        status="settled" if ok else "unsettled"
+        cycle_finish(cid,status,result)
+        result["cycle_status"]=status
+        emit(result)
+        return 0 if ok else 2
+    except BaseException:
+        cycle_finish(cid,"error",result)
+        raise
 
 def history_plan(a):
     """Report retention candidates; preserve all deduplication and recovery evidence."""
@@ -1130,6 +1222,8 @@ def main():
     cycle.add_argument("--parallel",type=int,default=2)
     cycle.add_argument("--watch-timeout",type=int,default=90)
     cycle.set_defaults(fn=recovery_cycle)
+    health=sub.add_parser("recovery-health",help="Read-only last recovery cycle diagnostic")
+    health.set_defaults(fn=recovery_health)
     retention=sub.add_parser("history-plan",help="Read-only retention inventory; no deletion")
     retention.add_argument("--days",type=int,default=90)
     retention.set_defaults(fn=history_plan)
