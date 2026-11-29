@@ -10,8 +10,8 @@ It does not change ChatGPT browser notification behavior.
 ## Development baseline
 
 This repository extracts the working local implementation into an isolated,
-version-controlled checkout. The production installation is separate. Native
-configuration installation and upgrade tooling are not yet production-ready.
+version-controlled checkout. The production installation is separate. The native configuration planner and guarded installer are available for staged
+validation; live deployment and versioned runtime upgrades are not yet accepted.
 
 Requirements: Windows 11, Python 3.12+, the Windows .NET Framework compiler and
 WinRT metadata. The core uses Python's standard library. Node.js and the relevant
@@ -49,6 +49,7 @@ directory. Never point development or CI at production state.
 See [architecture](docs/architecture.md), [acceptance](docs/acceptance.md),
 [development roadmap](docs/roadmap.md), and [security](SECURITY.md).
 
-Native hook recipes and the final OpenCode plugin template are included for
-future installer work. They are not applied by cloning, building, or testing.
-Do not configure a second observer for the same production agent.
+Native hooks can be planned and configured with the explicit-target tool
+described in [native configuration](docs/native-configuration.md). Cloning,
+building, or testing never applies them. Do not configure a second observer
+for the same production agent.

@@ -18,3 +18,10 @@ deduplication has not been established.
 
 The production runtime and its database/configuration stay outside this
 repository. No automatic installation or update occurs during development.
+
+The native stable-turn history now retains hashed identities for Codex,
+Antigravity and OpenCode. Delayed events referencing an already-observed
+older turn cannot reopen it or terminate a newer turn. Existing databases
+seed the currently retained identity on first observation; previously
+discarded historical identities cannot be recovered. Events without a stable
+turn identity still have the original session-sequence limitations.

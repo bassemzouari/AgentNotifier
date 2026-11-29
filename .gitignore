@@ -27,3 +27,5 @@ notification-state/
 coverage.xml
 .coverage
 local-config/
+
+.agent-notifier-config-backups/
