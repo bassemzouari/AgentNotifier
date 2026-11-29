@@ -175,7 +175,13 @@ def plan(home: Path, runtime: Path, agents: list[str], python: str) -> list[Chan
     safe_path(home, ".")
     if not home.is_dir() or not runtime.is_dir():
         raise Conflict("Home and runtime must already exist")
-    for name in ("agent-notify.py", "agent_notify_native.py", "agent-toast.exe"):
+    if (runtime / "agent-notifier-install.json").exists():
+        from runtime_store import active_release
+        active_release(runtime)
+        required = ("agent-notify.py", "agent_notify_native.py")
+    else:
+        required = ("agent-notify.py", "agent_notify_native.py", "agent-toast.exe")
+    for name in required:
         if not (runtime / "bin" / name).is_file():
             raise Conflict("Runtime incomplete; build or stage it first")
     return [Change(agent, before, desired(agent, before, runtime, python))

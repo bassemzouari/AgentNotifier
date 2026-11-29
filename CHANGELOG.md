@@ -2,6 +2,9 @@
 
 ## Unreleased — v0.2.0 development
 
+- Add a versioned runtime store, stable verified dispatchers, generation-guarded activation and rollback.
+- Verify shared-state continuity and hook replay deduplication across runtime switches in a disposable installation.
+
 - Add explicit-target native hook plan, apply and guarded rollback tooling.
 - Preserve existing Windows DACLs and protect staged configuration backups.
 - Reject ambiguous JSON, foreign hooks and modified rollback targets.
