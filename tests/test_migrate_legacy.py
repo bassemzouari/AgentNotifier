@@ -198,6 +198,62 @@ print(json.dumps({{"db": str(DB), "legacy": True}}))
             self.assertEqual(child.returncode, 0, child.stderr)
             self.assertTrue(Path(json.loads(child.stdout)["db"]).samefile(self.db))
 
+    def test_observer_compatible_cutover_interleaves_both_entrypoints(self):
+        self.prepare()
+        real = config.atomic_write
+        checkpoints = []
+        def observe(path, data, **kwargs):
+            result = real(path, data, **kwargs)
+            if path in [self.root / "bin" / n for n in migration.ENTRYPOINTS]:
+                for name in migration.ENTRYPOINTS:
+                    self.assertEqual(self.invoke(name), {"db": str(self.db), "legacy": True})
+                checkpoints.append(path.name)
+            return result
+        with patch.object(config, "atomic_write", side_effect=observe):
+            migration.apply(self.root, keep_servers=True)
+        self.assertEqual(checkpoints, list(migration.ENTRYPOINTS))
+        self.assertEqual(manager.status(self.root)["current"], migration.LEGACY)
+
+    def test_legacy_import_remains_pinned_after_candidate_activation(self):
+        self.prepare()
+        migration.apply(self.root, keep_servers=True)
+        manager.activate(self.root, "0.2.0-dev.3", 1)
+        child = subprocess.run([sys.executable, "-B", "-c",
+                                "import sys; sys.path.insert(0, sys.argv[1]); import agent_notify_native",
+                                str(self.root / "bin")], capture_output=True, text=True, timeout=10)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        result = json.loads(child.stdout)
+        self.assertTrue(Path(result["db"]).samefile(self.db))
+        self.assertTrue(result["legacy"])
+
+    def test_interrupted_observer_cutover_keeps_both_entrypoints_working(self):
+        self.prepare()
+        real = config.atomic_write
+        def fail(path, data, **kwargs):
+            if path == self.root / "bin/agent_notify_native.py":
+                raise OSError("synthetic cutover interruption")
+            return real(path, data, **kwargs)
+        with patch.object(config, "atomic_write", side_effect=fail):
+            with self.assertRaises(OSError):
+                migration.apply(self.root, keep_servers=True)
+        for name in migration.ENTRYPOINTS:
+            self.assertTrue(self.invoke(name)["legacy"])
+        with self.assertRaises(store.StoreError):
+            manager.status(self.root)
+        migration.apply(self.root, keep_servers=True)
+
+    def test_observer_cutover_refuses_old_bootstrap(self):
+        self.prepare()
+        staged = self.root / migration.JOURNAL / "prepared"
+        path = staged / "bin/agent-notify.py"
+        path.write_bytes(path.read_bytes() + b"\n# simulated older bootstrap\n")
+        marker = store.read_json(staged / store.MARKER)
+        marker["bootstrap"][path.name] = store.hash_file(path)
+        store.atomic_json(staged / store.MARKER, marker)
+        with self.assertRaises(store.StoreError):
+            migration.apply(self.root, keep_servers=True)
+        self.assert_legacy()
+
     def test_existing_reserved_path_refused(self):
         (self.root / "releases").mkdir()
         self.assertFalse(migration.plan(self.root)["ready"])

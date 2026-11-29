@@ -1,7 +1,7 @@
 """Prepare and adopt a legacy notification runtime without moving its state or hooks.
 
-The operator must stop affected agent sessions before cutover. This is not a
-live migration protocol: legacy processes do not participate in our lock.
+Ordinary adoption requires quiescent sessions. Observer-compatible adoption
+allows persistent servers to remain open for this known, shared-state runtime.
 """
 from __future__ import annotations
 
@@ -242,9 +242,9 @@ def preflight(root, data, staged):
                     raise store.StoreError("Unexpected existing release files")
 
 
-def apply(root, quiescent=False):
-    if not quiescent:
-        raise store.StoreError("Explicit quiescent-session confirmation required")
+def apply(root, quiescent=False, keep_servers=False):
+    if quiescent == keep_servers:
+        raise store.StoreError("Select exactly one cutover mode")
     root, db = legacy_paths(root)
     with journal_lock(root) as journal:
         data, staged = load(root, journal)
@@ -253,6 +253,13 @@ def apply(root, quiescent=False):
             return {"adopted": False, "current": store.pointer(root)["current"]}
         quiet_database(db)
         preflight(root, data, staged)
+        if keep_servers:
+            # Only use the reviewed, transition-compatible bootstrap, never
+            # a previously prepared incompatible dispatcher.
+            for name in store.BOOTSTRAP:
+                source = SOURCE / "scripts" / ("runtime_store.py" if name == "_agent_runtime.py" else "runtime_dispatch.py")
+                if store.hash_file(staged / "bin" / name) != store.hash_file(source):
+                    raise store.StoreError("Prepared bootstrap lacks verified transition support")
         data["phase"] = "applying"
         store.atomic_json(journal / "migration.json", data)
         # Every replacement is individually atomic; a crash may leave a mixed
@@ -312,6 +319,8 @@ def main():
     for name in ("apply", "recover"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--quiescent", action="store_true")
+        if name == "apply":
+            cmd.add_argument("--keep-servers", action="store_true")
     a = p.parse_args()
     try:
         if a.command == "plan":
@@ -319,7 +328,7 @@ def main():
         elif a.command == "prepare":
             result = prepare(a.root, a.version)
         elif a.command == "apply":
-            result = apply(a.root, a.quiescent)
+            result = apply(a.root, a.quiescent, a.keep_servers)
         else:
             result = recover(a.root, a.quiescent)
         print(json.dumps(result))
