@@ -58,3 +58,5 @@ for the same production agent.
 For isolated, versioned staging, activation and rollback, see [versioned runtime management](docs/versioned-runtime.md). This does not migrate an existing production installation.
 
 For guarded adoption of an existing legacy installation, see [legacy migration](docs/legacy-migration.md). Use the documented quiescent or verified observer-compatible mode as appropriate.
+
+For the optional dedicated Windows sender, see [toast identity](docs/toast-identity.md).

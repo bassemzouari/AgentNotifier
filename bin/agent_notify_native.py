@@ -66,6 +66,36 @@ def connection():
             yield db
     finally:
         db.close()
+DEDICATED_ID="AgentNotifier.Desktop"
+
+def toast_identity(database):
+    """Explicit state-local opt-in; missing means legacy, invalid fails closed."""
+    path=database.parent/"toast-identity.json"
+    try:
+        with path.open("rb") as stream:
+            raw=stream.read(4097)
+    except FileNotFoundError:
+        return None
+    def unique(pairs):
+        result={}
+        for key,value in pairs:
+            if key in result: raise ValueError("Duplicate notification identity field")
+            result[key]=value
+        return result
+    if len(raw)>4096:
+        raise ValueError("Oversized notification identity configuration")
+    obj=json.loads(raw,object_pairs_hook=unique)
+    if not isinstance(obj,dict) or set(obj)!={"identity"}:
+        raise ValueError("Invalid notification identity configuration")
+    identity=obj["identity"]
+    if not isinstance(identity,str) or not (identity==DEDICATED_ID or re.fullmatch(r"AgentNotifier\.Fixture\.[a-f0-9]{32}",identity)):
+        raise ValueError("Unsupported notification identity")
+    return identity
+
+def toast_command(executable,database,tag,title,body):
+    identity=toast_identity(database)
+    return [str(executable),*(["--identity",identity] if identity else []),tag,title,body]
+
 def deliver(session,turn,kind,agent,project,duration):
     tag=digest(session+":"+turn+":"+kind)[:16]
     body=f"{agent} | {project[:72]} | {session[:12]}"
@@ -73,11 +103,13 @@ def deliver(session,turn,kind,agent,project,duration):
         body+=f" | {duration:.1f}s"
     result="delivery-failed"
     try:
-        p=subprocess.run([str(ROOT/"bin/agent-toast.exe"),tag,
-                          "AI agent: "+LABELS[kind],body],capture_output=True,
+        p=subprocess.run(toast_command(ROOT/"bin/agent-toast.exe",DB,tag,
+                          "AI agent: "+LABELS[kind],body),capture_output=True,
                          text=True,timeout=5,creationflags=subprocess.CREATE_NO_WINDOW)
         if p.returncode==0:
             result="history-confirmed" if "history-confirmed" in p.stdout else "submitted-not-in-history"
+    except ValueError:
+        result="delivery-failed"
     except (OSError,subprocess.TimeoutExpired):
         result="delivery-unknown"
     with connection() as db:

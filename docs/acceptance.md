@@ -94,3 +94,13 @@ least privilege, two triggers, 15-minute cadence, IgnoreNew, 10-minute limit
 and no wake. No scheduler registration, restart or actual logon test was done.
 The initial PowerShell planning implementation was blocked by execution policy;
 it was removed and replaced with a Python XML generator without policy changes.
+
+## Dedicated identity development acceptance
+
+Unique temporary identities passed actual Windows history verification. A
+managed fixture verified create-only registration, idempotent enable, refusal
+of existing registration, wrapper and synthetic native delivery, and disable
+without losing database history. Fixture history and registry entries removed.
+No production sender switch. Fixed Windows settings action XML validated;
+actual click, visual banner, arbitrary task actions and broad OS compatibility
+remain unaccepted.
