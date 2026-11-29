@@ -199,3 +199,35 @@ stale concurrent outcomes prevented from replacing a newer attempt. No raw
 journal content or prompts are persisted. No cooldown, autonomous retry of
 delivery claims or history deletion is added. Scoped observer recovery retains
 its existing guarded behavior.
+
+## Scheduled recovery backoff and health
+
+The combined recovery-cycle applies a passive observation cooldown from the
+last durable selection: 15 minutes, 30 minutes, 60 minutes and at most
+120 minutes. A crash before dispatch still counts as a selection. The actual
+scheduler cadence can make the elapsed wait longer. A large backwards clock
+change is visible as deferred_clock; it is not silently bypassed. An explicit
+queue-recover --apply bypasses this delay while retaining owner and request
+identity checks, and records its own selection. No prompts or ambiguous
+notification deliveries are retried.
+
+    python $n recovery-cycle
+    python $n recovery-health
+
+Recovery preview is read-only. It reports deferred_cooldown or deferred_clock
+and the eligible_at timestamp. The health command reads a single durable
+latest-cycle record with UTC start/finish, aggregate decision/result counts,
+and status. A running record with a proven dead owner is reported interrupted.
+A live or unverifiable cycle owner prevents another combined apply; a proven
+dead owner permits replacement. Manual queue-recover and queue-watch remain
+independent, with the existing per-request ownership arbitration. This is not
+a system-wide mutex for all manual watchers.
+
+A settled cycle means selected actions settled, including an empty selection;
+cooldown-deferred and otherwise unresolved tasks can still exist. Inspect
+the preview as well as the health record. The record is bounded to one row;
+it is not a historical log. Errors retain aggregate counts rather than raw
+exception text or agent content. Old releases ignore this additive table.
+The next cycle replaces the prior summary. No notification or task history
+is removed. Crash cleanup of orphaned passive watcher children remains
+separate work.

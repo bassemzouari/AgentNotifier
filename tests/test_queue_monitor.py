@@ -242,12 +242,75 @@ class QueueTests(unittest.TestCase):
         args=argparse.Namespace(apply=True,limit=1,parallel=1,watch_timeout=5)
         with patch.object(m.subprocess,"run",side_effect=watcher),patch.object(m,"emit"):
             for i in range(4):
-                self.assertEqual(m.recovery_cycle(args),2)
+                self.assertEqual(m.queue_recover(args),2)
         self.assertEqual(chosen,[first,*others,first])
         with m.read_connection() as db:
             attempts=db.execute("SELECT attempts,outcome FROM queue_recovery_attempts WHERE task_id=?",(first,)).fetchone()
             self.assertEqual(tuple(attempts),(2,"unsettled"))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0],0)
+
+    def test_scheduled_backoff_and_manual_override(self):
+        tid=self.task()
+        a=argparse.Namespace(apply=True,limit=1,parallel=1,watch_timeout=5)
+        with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],1)) as run, patch.object(m,"emit"):
+            self.assertEqual(m.recovery_cycle(a),2)
+            self.assertEqual(m.recovery_cycle(a),0)
+            self.assertEqual(run.call_count,1)
+            row=m.queue_recovery_plan(1,backoff=True)[0]
+            self.assertEqual(row["decision"],"deferred_cooldown")
+            self.assertEqual(row["recovery_attempts"],1)
+            self.assertEqual(m.queue_recover(a),2)
+            self.assertEqual(run.call_count,2)
+        with m.connection() as db:
+            db.execute("UPDATE queue_recovery_attempts SET selected_at='2000-01-01T00:00:00+00:00'")
+        self.assertEqual(m.queue_recovery_plan(1,backoff=True)[0]["decision"],"recoverable")
+        self.assertEqual([m.recovery_delay(i) for i in (1,2,3,4,100)], [900,1800,3600,7200,7200])
+
+    def test_cooldown_preview_is_read_only_and_future_clock_visible(self):
+        tid=self.task()
+        m.queue_recovery_plan(1,reserve=True)
+        with m.connection() as db:
+            db.execute("UPDATE queue_recovery_attempts SET selected_at='2099-01-01T00:00:00+00:00'")
+        before=m.DB.read_bytes()
+        self.assertEqual(m.queue_recovery_plan(1,backoff=True)[0]["decision"],"deferred_clock")
+        self.assertEqual(m.DB.read_bytes(),before)
+
+    def test_cycle_status_claim_and_stale_finish(self):
+        self.assertFalse(m.DB.exists())
+        out=[]
+        with patch.object(m,"emit",side_effect=out.append):
+            m.recovery_health(None)
+        self.assertEqual(out,[{"last_cycle":None}])
+        self.assertFalse(m.DB.exists())
+        cid=m.cycle_begin()
+        self.assertIsNotNone(cid)
+        self.assertIsNone(m.cycle_begin())
+        m.cycle_finish(cid,"settled",{})
+        newer=m.cycle_begin()
+        self.assertNotEqual(cid,newer)
+        m.cycle_finish(cid,"error",{})
+        with patch.object(m,"emit",side_effect=out.append),patch.object(m,"queue_worker_state",return_value="gone"):
+            m.recovery_health(None)
+        self.assertEqual(out[-1]["last_cycle"]["cycle_id"],newer)
+        self.assertEqual(out[-1]["last_cycle"]["status"],"interrupted")
+        with patch.object(m,"queue_worker_state",return_value="unknown"):
+            self.assertIsNone(m.cycle_begin())
+        with patch.object(m,"queue_worker_state",return_value="gone"):
+            self.assertIsNotNone(m.cycle_begin())
+
+    def test_cycle_error_persisted_without_raw_exception(self):
+        self.task()
+        a=argparse.Namespace(apply=True,limit=1,parallel=1,watch_timeout=5)
+        with patch.object(m,"apply_queue_recovery",side_effect=RuntimeError("private fixture content")):
+            with self.assertRaises(RuntimeError):
+                m.recovery_cycle(a)
+        out=[]
+        before=m.DB.read_bytes()
+        with patch.object(m,"emit",side_effect=out.append):
+            self.assertEqual(m.recovery_health(None),0)
+        self.assertEqual(out[-1]["last_cycle"]["status"],"error")
+        self.assertNotIn("private fixture content",str(out))
+        self.assertEqual(m.DB.read_bytes(),before)
 
     def test_reservation_survives_interruption_and_preview_is_read_only(self):
         first=self.task()
