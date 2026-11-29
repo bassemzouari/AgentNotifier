@@ -187,11 +187,13 @@ def event(tid,kind,code=None,final=True,key=None,disable_after=False,guard=None)
     toast = ROOT / "bin/agent-toast.exe"
     result = "delivery-failed"
     try:
-        p = subprocess.run([str(toast),tag,"AI agent: "+label,body],
+        p = subprocess.run(native.toast_command(toast,DB,tag,"AI agent: "+label,body),
                            capture_output=True,text=True,timeout=15,
                            creationflags=subprocess.CREATE_NO_WINDOW)
         if p.returncode == 0:
             result = "history-confirmed" if "history-confirmed" in p.stdout else "submitted-not-in-history"
+    except ValueError:
+        result = "delivery-failed"
     except (OSError,subprocess.TimeoutExpired):
         result = "delivery-unknown"
     with connection() as db:
@@ -994,11 +996,18 @@ def status(a):
 def doctor(a):
     with connection() as db:
         integrity=db.execute("PRAGMA quick_check").fetchone()[0]
+    try:
+        identity=native.toast_identity(DB) or "legacy-powershell"
+        identity_valid=True
+    except (OSError,ValueError):
+        identity="invalid"
+        identity_valid=False
     emit({"sqlite":integrity,"python":sys.version.split()[0],
           "toast_helper":(ROOT/"bin/agent-toast.exe").is_file(),
+          "toast_identity":identity,"toast_identity_config_valid":identity_valid,
           "acpx":bool(shutil.which("acpx.cmd")),"node":bool(shutil.which("node.exe")),
           "state_path":str(DB)})
-    return 0 if integrity=="ok" and (ROOT/"bin/agent-toast.exe").is_file() else 1
+    return 0 if integrity=="ok" and (ROOT/"bin/agent-toast.exe").is_file() and identity_valid else 1
 
 def toggle(a):
     with connection() as db:

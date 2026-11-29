@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased - dedicated Windows notification identity
+
+- Add opt-in per-user AgentNotifier sender, create-only registration and history-preserving disable.
+- Add fixed Windows notification-settings action, strict XML text handling and selected-sender diagnostics.
+- Verify actual wrapper/native delivery under an isolated identity; no production registration.
+
 ## Unreleased - bounded recovery cycle
 
 - Add combined read-only recovery preview and explicit bounded apply for acknowledged queues and lost scoped observers.
