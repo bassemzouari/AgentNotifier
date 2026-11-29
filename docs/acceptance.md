@@ -15,3 +15,28 @@ detached ACPX queue tracking, interactive intervention/cancellation,
 persistent owner deduplication, restart recovery, dedicated application
 identity, and notification click actions. Other ACPX adapters remain
 individually untested. No claim of universal integration.
+
+## Release candidate 0.2.0-rc.1
+
+- Windows local and GitHub CI regression suite: 65 passing tests.
+- Disposable installation: both entrypoints used between atomic replacements,
+  actual Windows notification history confirmation, interrupted adoption
+  recovery, and shared database continuity.
+- Production: adopted legacy runtime, activated candidate, produced actual
+  Windows-history-confirmed notification, rolled back to the verified legacy
+  release, and reactivated the candidate. All pre-existing record identities
+  remained present; native hook configuration and original helper unchanged.
+  All six observed application-server and tunnel process identities survived
+  the cutover. A live read-only gateway tool invocation passed before and after.
+- Authenticated post-cutover native one-shot tasks: Claude Code, Copilot CLI,
+  OpenCode (turn_completed), Antigravity (turn_stopped); each produced one
+  history-confirmed notification.
+- Candidate runtime built from commit 95c5535d0a909bcbe8249fad9ddc294882385b8b.
+  Release metadata changes do not modify the deployed runtime payload.
+
+Outstanding: native Codex hook trust review and successful post-cutover
+authenticated turn (not retried during quota limit); real interactive
+intervention, cancellation and authentication-event acceptance; detached ACPX,
+arbitrary IDE/desktop integration, restart behavior, notification banners and
+dedicated identity. Prior production tests do not establish general zero-loss
+migration or universal agent compatibility. This is a private prerelease.

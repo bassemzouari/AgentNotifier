@@ -92,7 +92,7 @@ protection against malicious same-user modification.
 
 ## Acceptance
 
-Twelve fixture tests cover read-only planning, exact backup preservation, state
+Sixteen fixture tests cover read-only planning, exact backup preservation, state
 continuity, recovery after partial cutover, collision and changed-file
 refusal, database activity checks, and cross-process locking.
 
@@ -126,3 +126,5 @@ This is not a guarantee of zero lost notifications under every possible Windows
 sharing failure, forced termination, or concurrent external edit. It preserves
 agent processes and avoids the previously identified mixed-bootstrap failure.
 Use the quiescent recovery mode only when its documented conditions hold.
+
+Production acceptance: the observer-compatible cutover, activation, actual toast, rollback and reactivation passed on 2026-11-29. The observed persistent servers survived with unchanged process identities. See acceptance.md for scope and remaining limits.

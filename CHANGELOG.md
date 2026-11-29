@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased — v0.2.0 development
+## 0.2.0-rc.1 (2026-11-29)
+
+- Add observer-compatible adoption that preserves notification handling between launcher replacements.
+- Verify actual production cutover, Windows delivery, rollback, and reactivation without restarting persistent agent servers.
+- Reverify native Claude Code, Copilot CLI, OpenCode, and Antigravity terminal notifications after deployment.
 
 - Add guarded legacy adoption with original runtime backups, verified SQLite snapshot, shared-state rollback release, and interrupted-cutover recovery.
 
