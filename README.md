@@ -27,7 +27,11 @@ From the repository root in PowerShell:
 
 Tests use temporary databases and synthetic subprocesses; they do not make AI
 requests, modify native agent configuration, or use the operational database.
-The Windows CI runner checks compilation and tests, not visible toast delivery.
+The Windows CI matrix checks compilation, tests and archive verification on
+Windows Server 2022/Python 3.12 and Windows Server 2025/Python 3.12 and 3.13.
+All three targets passed on the release-hardening development commit.
+This is not a claim of visible toast delivery on every target.
+See [security and proposed support scope](SECURITY.md).
 
 ## Use the checkout
 

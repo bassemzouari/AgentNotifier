@@ -20,6 +20,14 @@ by this document. Review against the exact proposed public tag.
   imports. pyproject.toml declares no third-party Python dependencies.
   This is not a vulnerability scan of external software.
 
+A subsequent targeted metadata scan covered 14 issues/pull requests,
+zero issue comments, zero inline review comments, two releases and their two
+assets. All returned no matches for the selected privacy patterns. A separate
+GraphQL query confirmed 14 pull requests, zero formal reviews, discussions
+disabled, and no matching private-data patterns in the repository description
+or homepage. These checks are limited to the observed records and patterns;
+they do not replace human review or authorize public visibility.
+
 Before any public release, repeat the review on the intended public history,
 including commit messages, metadata, all reachable refs, binary assets and
 release attachments. Review repository issues, PRs and discussions as well.
@@ -64,9 +72,11 @@ and owner approval gate.
 
 ## Compatibility expansion
 
-CI now targets Windows Server 2022 with Python 3.12 and Windows Server 2025
-with Python 3.12 and 3.13. These are test targets, not accepted compatibility
-claims until results pass for the intended commit. The matrix runs helper
+The expanded CI matrix passed all six pull-request checks and all three
+post-merge jobs for commit 7517b5bcc2d46c957e17820a978b717e519247ba
+(run 46277754338): Windows Server 2022 with Python 3.12, and Windows Server
+2025 with Python 3.12 and 3.13. These are build and automated-test acceptance
+claims, not universal interactive compatibility claims. The matrix runs helper
 compilation, the isolated regression suite and the archive packaging verifier.
 It does not prove interactive Windows 11 banners, logon behavior or native
 agent authentication. Windows 11 x64 with Python 3.12 remains the actual
@@ -86,7 +96,8 @@ Python versions are not operationally accepted.
 - Pending: decide signing/provenance policy and distribution security; a hash
   from the same release account is not independent publisher authentication.
 - Pending: define supported versions, security reporting/contact and update
-  policy before public stable release.
+  policy before public stable release. Proposed support scope and reporting
+  workflow are documented in SECURITY.md; owner approval is still required.
 
 Do not treat an optional feature's documented limitation as an acceptance pass.
 Keep production and test state separate. No automatic installation, registry
