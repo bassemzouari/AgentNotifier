@@ -177,3 +177,25 @@ produced one history-confirmed interruption notification; a repeated cycle
 produced no duplicate. Windows Task Scheduler COM parsed the unregistered XML
 and confirmed the resolved user identity, least privilege, interval, overlap
 policy and execution limit. No persistent task was registered.
+
+## Fair queue recovery
+
+Recovery previews prioritize never-selected acknowledged tasks, then rotate
+through previously selected tasks by durable selection ordinal (oldest
+selection first). Both queue-recover --apply and recovery-cycle --apply record
+the selected attempt in a writer transaction before launching a passive
+watcher. A process interruption before watcher startup leaves a selected
+diagnostic and advances fairness on the next run. A wall-clock change does
+not affect the ordering. Existing live or unverifiable owners are excluded
+and queue-watch still claims ownership independently; no prompt replay.
+
+The preview exposes recovery_attempts, last_selected_at and
+last_recovery_outcome for each unresolved queue task. A selected outcome
+means only that recovery reserved an attempt, not proof of launch or delivery.
+Settled/unsettled describe the existing watcher result contract; an unresolved
+delivery claim is reported as delivery_unconfirmed. These are not guarantees
+that a toast was visible. The latest diagnostic is retained per task, with
+stale concurrent outcomes prevented from replacing a newer attempt. No raw
+journal content or prompts are persisted. No cooldown, autonomous retry of
+delivery claims or history deletion is added. Scoped observer recovery retains
+its existing guarded behavior.
