@@ -68,7 +68,10 @@ print(json.dumps({{"db": str(DB), "legacy": True}}))
         child = subprocess.run([sys.executable, str(self.root / "bin" / name)],
                                capture_output=True, text=True, timeout=10)
         self.assertEqual(child.returncode, 0, child.stderr)
-        return json.loads(child.stdout)
+        result = json.loads(child.stdout)
+        self.assertTrue(Path(result["db"]).samefile(self.db))
+        result["db"] = str(self.db)
+        return result
 
     def assert_legacy(self):
         for name, data in self.original.items():
@@ -193,7 +196,7 @@ print(json.dumps({{"db": str(DB), "legacy": True}}))
             child = subprocess.run([sys.executable, str(target)], env=env,
                                    capture_output=True, text=True, timeout=10)
             self.assertEqual(child.returncode, 0, child.stderr)
-            self.assertEqual(json.loads(child.stdout)["db"], str(self.db))
+            self.assertTrue(Path(json.loads(child.stdout)["db"]).samefile(self.db))
 
     def test_existing_reserved_path_refused(self):
         (self.root / "releases").mkdir()
