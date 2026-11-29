@@ -83,3 +83,14 @@ Final local acceptance: 99 regression tests passed. A separate-process
 Windows fixture exited its observer before recording the wrapper result.
 Guarded recovery produced one history-confirmed interruption notification,
 retained the linked native event, and rejected duplicate claims.
+
+## Bounded recovery-cycle development acceptance
+
+The console-free managed fixture action passed empty-state and real-process
+lost-observer recovery. Repeated recovery preserved one history-confirmed
+interruption notification. The unregistered task definition was parsed by
+Windows Task Scheduler COM and verified against the current user identity,
+least privilege, two triggers, 15-minute cadence, IgnoreNew, 10-minute limit
+and no wake. No scheduler registration, restart or actual logon test was done.
+The initial PowerShell planning implementation was blocked by execution policy;
+it was removed and replaced with a Python XML generator without policy changes.

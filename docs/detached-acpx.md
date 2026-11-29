@@ -140,3 +140,40 @@ policy. The native event is evidence of a turn, not proof of process success;
 no original completion toast is replayed. Live or unverifiable owners are
 refused. History planning excludes scoped ownership evidence. There is no
 automatic scheduler, and ambiguous delivery claims are never retried.
+
+## Bounded recovery cycle and scheduler plan
+
+The recovery-cycle command previews acknowledged orphaned queue tasks and
+lost scoped observers. It does not write on preview. Explicit --apply acts
+only on the selected existing tasks; queue recovery never resubmits prompts,
+and scoped recovery checks both owner and child identities in the claim
+transaction. Each class has its own limit (1-4); watcher concurrency is 1-2
+and timeout is 1-120 seconds. A clean exit describes selected recovery actions,
+not universal agent success or confirmation that no unresolved tasks exist.
+
+    python $n recovery-cycle
+    python $n recovery-cycle --apply --limit 2 --parallel 2 --watch-timeout 90
+
+After deployment, generate a proposed Task Scheduler definition using the
+repository script and the stable runtime root:
+
+    python scripts/plan_recovery_task.py --root "$HOME\.agents" --xml
+
+This is planning only. No task is registered. The proposed AgentNotifier-Recovery
+runs as the current personal Windows user with InteractiveToken and
+LeastPrivilege; at logon and every 15 minutes, it uses the matching pythonw.exe
+and the stable launcher, with no console, IgnoreNew overlap handling, 10-minute
+execution limit, no wake, and no new credentials. Explicit authorization and
+existing-task conflict checks are required before registration. The task
+must be independently accepted under its actual scheduled user environment
+(including PATH, provider CLI discovery, delivery and restart behavior).
+There is no automatic reboot acceptance claim. A rolled-back runtime without
+recovery-cycle cannot run this action; inspect and disable the schedule before
+rolling back to such a version.
+
+A disposable managed runtime accepted the exact console-free action on an
+empty database without creating it. A separate-process lost-owner fixture
+produced one history-confirmed interruption notification; a repeated cycle
+produced no duplicate. Windows Task Scheduler COM parsed the unregistered XML
+and confirmed the resolved user identity, least privilege, interval, overlap
+policy and execution limit. No persistent task was registered.

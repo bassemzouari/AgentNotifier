@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased - bounded recovery cycle
+
+- Add combined read-only recovery preview and explicit bounded apply for acknowledged queues and lost scoped observers.
+- Generate an unregistered per-user least-privilege Windows Task Scheduler definition with a console-free action.
+- Verify separate-process recovery and duplicate-free repeated cycle; actual scheduling remains opt-in.
+
 ## Unreleased - scoped observer ownership
 
 - Scope managed direct and recognized one-shot ACPX native-hook suppression to a live registered task and exact monitor process creation identity.

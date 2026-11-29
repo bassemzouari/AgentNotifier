@@ -311,5 +311,60 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(output[0][0]["state"],"turn_completed")
         self.assertTrue(output[0][0]["delivery_pending_or_unknown"])
 
+    def test_recovery_cycle_empty_preview_does_not_create_db(self):
+        output=[]
+        with patch.object(m,"emit",side_effect=output.append):
+            self.assertEqual(m.recovery_cycle(argparse.Namespace(apply=False,limit=2,parallel=2,watch_timeout=90)),0)
+        self.assertEqual(output,[{"mode":"preview","queued":[],"scoped":[]}])
+        self.assertFalse(m.DB.exists())
+
+    def test_recovery_cycle_bounds_refuse_before_access(self):
+        for limit,parallel,timeout in ((5,2,90),(2,3,90),(2,2,121),(0,1,1)):
+            with patch.object(m,"queue_recovery_plan") as plan:
+                with self.assertRaises(ValueError):
+                    m.recovery_cycle(argparse.Namespace(apply=True,limit=limit,parallel=parallel,watch_timeout=timeout))
+                plan.assert_not_called()
+
+    def test_recovery_cycle_preview_preserves_db_and_never_applies(self):
+        self.task()
+        before=m.DB.read_bytes()
+        output=[]
+        with patch.object(m,"emit",side_effect=output.append),patch.object(m,"apply_queue_recovery") as apply,patch.object(m,"event") as event:
+            self.assertEqual(m.recovery_cycle(argparse.Namespace(apply=False,limit=2,parallel=2,watch_timeout=90)),0)
+            apply.assert_not_called(); event.assert_not_called()
+        self.assertEqual(output[0]["queued"][0]["decision"],"recoverable")
+        self.assertEqual(m.DB.read_bytes(),before)
+
+    def test_recovery_cycle_apply_only_observes_acknowledged_tasks(self):
+        tid=self.task()
+        output=[]
+        def watcher(*args,**kwargs):
+            self.assertEqual(args[0][3:],["queue-watch",tid,"--watch-timeout","5"])
+            m.event(tid,"turn_completed")
+            return subprocess.CompletedProcess([],0)
+        with patch.object(m.subprocess,"run",side_effect=watcher) as run,patch.object(m,"emit",side_effect=output.append):
+            self.assertEqual(m.recovery_cycle(argparse.Namespace(apply=True,limit=2,parallel=2,watch_timeout=5)),0)
+        self.assertEqual(run.call_count,1)
+        self.assertTrue(output[0]["queued_results"][0]["ended"])
+
+    def test_recovery_cycle_scoped_inventory_and_guarded_claim(self):
+        a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.DEFAULT_EVENTS)
+        tid=m.new_task(a,"native",scoped=True)
+        with m.connection() as db:
+            db.execute("UPDATE tasks SET pid=12345,creation='fixture-child' WHERE id=?",(tid,))
+            db.execute("INSERT INTO native_events VALUES(?,?,?,?,?,?)",("fixture", "1","turn_completed",m.utc(),"suppressed-owner",1))
+            db.execute("INSERT INTO scoped_observer_events VALUES(?,?,?,?)",("fixture","1","turn_completed",tid))
+        out=[]
+        with patch.object(m,"queue_worker_state",return_value="unknown"),patch.object(m,"emit",side_effect=out.append):
+            self.assertEqual(m.recovery_cycle(argparse.Namespace(apply=True,limit=2,parallel=2,watch_timeout=5)),0)
+        self.assertEqual(out[-1]["scoped"][0]["decision"],"owner_unknown")
+        self.assertIsNone(self.row(tid)["ended"])
+        with patch.object(m,"queue_worker_state",return_value="gone"),patch.object(m,"emit",side_effect=out.append):
+            self.assertEqual(m.recovery_cycle(argparse.Namespace(apply=True,limit=2,parallel=2,watch_timeout=5)),0)
+        self.assertEqual(self.row(tid)["state"],"monitor_interrupted")
+        self.assertTrue(out[-1]["scoped_results"][0]["claimed_interruption"])
+        with m.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events WHERE task_id=?",(tid,)).fetchone()[0],1)
+
 if __name__=="__main__":
     unittest.main()

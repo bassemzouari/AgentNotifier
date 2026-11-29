@@ -747,18 +747,22 @@ def queue_recover(a):
     if not a.apply:
         emit({"mode":"preview","tasks":plan})
         return 0
-    # All child processes invoke only queue-watch. The transaction in queue_claim
-    # arbitrates concurrent recovery calls; no prompt can be replayed here.
+    results=apply_queue_recovery(plan,a.watch_timeout,a.parallel)
+    emit({"mode":"apply","tasks":plan,"results":results})
+    return 0 if queue_recovery_settled(results) else 2
+
+def apply_queue_recovery(plan,watch_timeout,parallel):
+    # Only queue-watch; ownership is arbitrated by queue_claim.
     def observe(item):
         tid=item["task_id"]
         try:
             child=subprocess.run([sys.executable,"-B",str(Path(__file__).resolve()),
-                                  "queue-watch",tid,"--watch-timeout",str(a.watch_timeout)],
+                                  "queue-watch",tid,"--watch-timeout",str(watch_timeout)],
                                  stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL,
                                  env=queue_environment(True),
                                  creationflags=subprocess.CREATE_NO_WINDOW,
-                                 timeout=a.watch_timeout+90)
+                                 timeout=watch_timeout+90)
             result=child.returncode
         except (OSError,subprocess.TimeoutExpired):
             result=None
@@ -770,12 +774,14 @@ def queue_recover(a):
                 "ended":bool(row and row["ended"]),
                 "delivery_pending_or_unknown":bool(claimed)}
     eligible=[item for item in plan if item["decision"]=="recoverable"]
-    with ThreadPoolExecutor(max_workers=a.parallel) as pool:
+    with ThreadPoolExecutor(max_workers=parallel) as pool:
         results=list(pool.map(observe,eligible))
-    emit({"mode":"apply","tasks":plan,"results":results})
+    return results
+
+def queue_recovery_settled(results):
     terminal={"turn_completed","turn_failed","turn_stopped","cancelled"}
-    return 0 if all(r["watcher_exit"]==0 and r["ended"] and r["state"] in terminal
-                    and not r["delivery_pending_or_unknown"] for r in results) else 2
+    return all(r["watcher_exit"]==0 and r["ended"] and r["state"] in terminal
+               and not r["delivery_pending_or_unknown"] for r in results)
 
 def observer_recovery_decision(db,row):
     if not db.execute("SELECT 1 FROM scoped_observers WHERE task_id=? AND agent=?",(row["id"],row["agent"])).fetchone():
@@ -810,6 +816,57 @@ def observer_recover(a):
                   observer_recovery_decision(db,row)=="recoverable_interruption") if decision=="recoverable_interruption" else False
     emit({"mode":"apply","task_id":a.id,"decision":decision,"claimed_interruption":bool(claimed)})
     return 0 if claimed or decision=="settled" else 2
+
+def observer_recovery_plan(limit):
+    if not 1<=limit<=100:
+        raise ValueError("Recovery limit out of range")
+    if not DB.exists(): return []
+    result=[]
+    with read_connection() as db:
+        tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"tasks","scoped_observers","scoped_observer_events","native_events"}<=tables:
+            return []
+        rows=db.execute("""SELECT t.* FROM tasks t JOIN scoped_observers o ON o.task_id=t.id
+            WHERE t.ended IS NULL ORDER BY t.started,t.id""").fetchall()
+        selected=0
+        for row in rows:
+            decision=observer_recovery_decision(db,row)
+            if decision=="recoverable_interruption":
+                if selected>=limit: decision="deferred_limit"
+                else: selected+=1
+            result.append({"task_id":row["id"],"state":row["state"],"decision":decision})
+    return result
+
+def recovery_cycle(a):
+    # Bounded, one-shot entry point for a separately authorized scheduler.
+    # Each class has its own limit so a long queue cannot starve lost owners.
+    if not 1<=a.limit<=4 or not 1<=a.watch_timeout<=120 or not 1<=a.parallel<=2:
+        raise ValueError("Recovery cycle bounds exceeded")
+    queued=queue_recovery_plan(a.limit)
+    scoped=observer_recovery_plan(a.limit)
+    result={"mode":"apply" if a.apply else "preview","queued":queued,"scoped":scoped}
+    if not a.apply:
+        emit(result)
+        return 0
+    scoped_results=[]
+    for item in scoped:
+        if item["decision"]!="recoverable_interruption": continue
+        tid=item["task_id"]
+        claimed=event(tid,"monitor_interrupted",guard=lambda db,row:
+                      observer_recovery_decision(db,row)=="recoverable_interruption")
+        with read_connection() as db:
+            row=db.execute("SELECT state,ended FROM tasks WHERE id=?",(tid,)).fetchone()
+            unresolved=db.execute("SELECT 1 FROM events WHERE task_id=? AND delivery='claimed' LIMIT 1",(tid,)).fetchone()
+        scoped_results.append({"task_id":tid,"claimed_interruption":bool(claimed),
+                              "state":row["state"] if row else "missing",
+                              "ended":bool(row and row["ended"]),
+                              "delivery_pending_or_unknown":bool(unresolved)})
+    queued_results=apply_queue_recovery(queued,a.watch_timeout,a.parallel)
+    result.update(scoped_results=scoped_results,queued_results=queued_results)
+    emit(result)
+    # Zero means the selected recovery actions settled; not agent success.
+    return 0 if queue_recovery_settled(queued_results) and all(
+        r["ended"] and not r["delivery_pending_or_unknown"] for r in scoped_results) else 2
 
 def history_plan(a):
     """Report retention candidates; preserve all deduplication and recovery evidence."""
@@ -1002,6 +1059,12 @@ def main():
     owner.add_argument("id")
     owner.add_argument("--apply",action="store_true")
     owner.set_defaults(fn=observer_recover)
+    cycle=sub.add_parser("recovery-cycle",help="Bounded combined recovery; read-only unless --apply")
+    cycle.add_argument("--apply",action="store_true")
+    cycle.add_argument("--limit",type=int,default=2,help="Maximum selected tasks per recovery class (1-4)")
+    cycle.add_argument("--parallel",type=int,default=2)
+    cycle.add_argument("--watch-timeout",type=int,default=90)
+    cycle.set_defaults(fn=recovery_cycle)
     retention=sub.add_parser("history-plan",help="Read-only retention inventory; no deletion")
     retention.add_argument("--days",type=int,default=90)
     retention.set_defaults(fn=history_plan)
