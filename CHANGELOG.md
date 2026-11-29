@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased - recovery fairness
+
+- Rotate bounded queue recovery by durable selection order and expose per-task recovery diagnostics without replaying prompts or uncertain deliveries.
+
 ## 0.7.0-rc.1 (2026-11-29)
 
 - Add the maintainer-authorized MIT license, attribution, SPDX metadata and NOTICE.

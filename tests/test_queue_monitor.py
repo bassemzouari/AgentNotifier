@@ -222,6 +222,66 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(plan[0]["task_id"],tid)
         self.assertEqual(m.DB.read_bytes(),before)
 
+    def test_recovery_rotation_advances_past_repeated_unsettled_watchers(self):
+        first=self.task()
+        a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.QUEUE_EVENTS)
+        others=[]
+        for i in range(2):
+            record="fair-record-"+str(i)
+            tid=m.new_task(a,"acpx-queue",(record,"fixture-session"))
+            m.queue_save_ack(tid,record,"fair-request-"+str(i))
+            others.append(tid)
+        with m.connection() as db:
+            for i,tid in enumerate([first,*others]):
+                db.execute("UPDATE tasks SET started=? WHERE id=?",
+                           ("2020-01-01T00:00:0"+str(i)+"+00:00",tid))
+        chosen=[]
+        def watcher(*args,**kwargs):
+            chosen.append(args[0][4])
+            return subprocess.CompletedProcess([],1)
+        args=argparse.Namespace(apply=True,limit=1,parallel=1,watch_timeout=5)
+        with patch.object(m.subprocess,"run",side_effect=watcher),patch.object(m,"emit"):
+            for i in range(4):
+                self.assertEqual(m.recovery_cycle(args),2)
+        self.assertEqual(chosen,[first,*others,first])
+        with m.read_connection() as db:
+            attempts=db.execute("SELECT attempts,outcome FROM queue_recovery_attempts WHERE task_id=?",(first,)).fetchone()
+            self.assertEqual(tuple(attempts),(2,"unsettled"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0],0)
+
+    def test_reservation_survives_interruption_and_preview_is_read_only(self):
+        first=self.task()
+        a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.QUEUE_EVENTS)
+        second=m.new_task(a,"acpx-queue",("second-record","fixture-session"))
+        m.queue_save_ack(second,"second-record","second-request")
+        with m.connection() as db:
+            db.execute("UPDATE tasks SET started='2000-01-01' WHERE id=?",(first,))
+        selected=m.queue_recovery_plan(1,reserve=True)[0]
+        self.assertEqual(selected["task_id"],first)
+        before=m.DB.read_bytes()
+        preview=m.queue_recovery_plan(1)
+        self.assertEqual(preview[0]["task_id"],second)
+        self.assertEqual(next(i for i in preview if i["task_id"]==first)["last_recovery_outcome"],"selected")
+        self.assertEqual(m.DB.read_bytes(),before)
+        m.queue_recovery_plan(1,reserve=True)
+        latest=m.queue_recovery_plan(1,reserve=True)[0]
+        self.assertEqual(latest["task_id"],first)
+        m.record_queue_recovery_outcome(selected,{"watcher_exit":1,"ended":False,
+            "state":"queued","delivery_pending_or_unknown":False})
+        with m.read_connection() as db:
+            row=db.execute("SELECT ordinal,outcome FROM queue_recovery_attempts WHERE task_id=?",(first,)).fetchone()
+            self.assertEqual(tuple(row),(latest["attempt_ordinal"],"selected"))
+
+    def test_reservation_never_selects_live_or_unknown_owners(self):
+        tid=self.task()
+        before=m.DB.read_bytes()
+        for state in ("live","unknown"):
+            with patch.object(m,"queue_worker_state",return_value=state):
+                plan=m.queue_recovery_plan(1,reserve=True)
+                self.assertEqual(plan[0]["decision"],"owner_"+state)
+                self.assertEqual(plan[0]["recovery_attempts"],0)
+        self.assertEqual(m.DB.read_bytes(),before)
+
     def test_unknown_worker_cannot_be_claimed_or_replaced(self):
         tid=self.task()
         with m.connection() as db:

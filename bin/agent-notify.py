@@ -714,38 +714,90 @@ def read_connection():
     finally:
         db.close()
 
-def queue_recovery_plan(limit):
-    if not 1<=limit<=100:
-        raise ValueError("Recovery limit out of range")
-    if not DB.exists():
+def queue_recovery_inventory(db,limit):
+    tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"tasks","queued_requests"}<=tables:
         return []
-    with read_connection() as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='queued_requests'").fetchone():
-            return []
-        rows=db.execute("""SELECT t.id,t.state,t.worker_pid,t.worker_creation,q.request_id
-            FROM tasks t LEFT JOIN queued_requests q ON q.task_id=t.id
-            WHERE t.mode='acpx-queue' AND t.ended IS NULL
-            ORDER BY t.started,t.id""").fetchall()
+    has_attempts="queue_recovery_attempts" in tables
+    columns=("a.ordinal,a.attempts,a.selected_at,a.outcome" if has_attempts else
+             "NULL AS ordinal,0 AS attempts,NULL AS selected_at,NULL AS outcome")
+    join=" LEFT JOIN queue_recovery_attempts a ON a.task_id=t.id" if has_attempts else ""
+    rows=db.execute("""SELECT t.id,t.state,t.worker_pid,t.worker_creation,q.request_id,"""+
+        columns+""" FROM tasks t LEFT JOIN queued_requests q ON q.task_id=t.id"""+join+
+        """ WHERE t.mode='acpx-queue' AND t.ended IS NULL
+        ORDER BY COALESCE(ordinal,0),t.started,t.id""").fetchall()
     result=[]
     selected=0
     for row in rows:
         owner=queue_worker_state(row["worker_pid"],row["worker_creation"])
         if row["request_id"] is None:
             decision="missing_acknowledgement"
-        elif owner in ("live","unknown"):
+        elif owner not in ("gone","unowned"):
             decision="owner_"+owner
         elif selected>=limit:
             decision="deferred_limit"
         else:
             decision="recoverable"
             selected+=1
-        result.append({"task_id":row["id"],"state":row["state"],"decision":decision})
+        result.append({"task_id":row["id"],"state":row["state"],"decision":decision,
+                       "recovery_attempts":row["attempts"] or 0,
+                       "last_selected_at":row["selected_at"],"last_recovery_outcome":row["outcome"]})
     return result
+
+
+def queue_recovery_plan(limit, reserve=False):
+    """Preview without writes; reserve selected attempts before passive observation."""
+    if not 1<=limit<=100:
+        raise ValueError("Recovery limit out of range")
+    if not DB.exists():
+        return []
+    with read_connection() as db:
+        plan=queue_recovery_inventory(db,limit)
+    if not reserve or not any(r["decision"]=="recoverable" for r in plan):
+        return plan
+    # Recompute under the same writer transaction that records selection.
+    # Monotonic ordinals avoid dependence on wall-clock ordering and survive
+    # a crash after selection. The watcher still arbitrates process ownership.
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS queue_recovery_attempts(
+            task_id TEXT PRIMARY KEY, ordinal INTEGER NOT NULL UNIQUE,
+            attempts INTEGER NOT NULL, selected_at TEXT NOT NULL,
+            outcome TEXT NOT NULL)""")
+        plan=queue_recovery_inventory(db,limit)
+        ordinal=db.execute("SELECT COALESCE(MAX(ordinal),0) FROM queue_recovery_attempts").fetchone()[0]
+        for item in plan:
+            if item["decision"]!="recoverable": continue
+            ordinal+=1
+            stamp=utc()
+            db.execute("""INSERT INTO queue_recovery_attempts VALUES(?,?,1,?,'selected')
+                ON CONFLICT(task_id) DO UPDATE SET ordinal=excluded.ordinal,
+                attempts=queue_recovery_attempts.attempts+1,
+                selected_at=excluded.selected_at,outcome='selected'""",
+                (item["task_id"],ordinal,stamp))
+            item.update(recovery_attempts=item["recovery_attempts"]+1,last_selected_at=stamp,
+                        last_recovery_outcome="selected",attempt_ordinal=ordinal)
+    return plan
+
+
+def record_queue_recovery_outcome(item,result):
+    # Only the exact reservation may update the latest diagnostic. A stale
+    # concurrent observer cannot overwrite a newer selection.
+    ordinal=item.get("attempt_ordinal")
+    if ordinal is None:
+        return
+    outcome="settled" if queue_recovery_settled([result]) else "unsettled"
+    if result["delivery_pending_or_unknown"]:
+        outcome="delivery_unconfirmed"
+    with connection() as db:
+        db.execute("""UPDATE queue_recovery_attempts SET outcome=?
+            WHERE task_id=? AND ordinal=?""",(outcome,item["task_id"],ordinal))
+
 
 def queue_recover(a):
     if not 1<=a.watch_timeout<=86400 or not 1<=a.parallel<=4:
         raise ValueError("Recovery timeout or concurrency out of range")
-    plan=queue_recovery_plan(a.limit)
+    plan=queue_recovery_plan(a.limit,reserve=a.apply)
     if not a.apply:
         emit({"mode":"preview","tasks":plan})
         return 0
@@ -771,10 +823,12 @@ def apply_queue_recovery(plan,watch_timeout,parallel):
         with read_connection() as db:
             row=db.execute("SELECT state,ended FROM tasks WHERE id=?",(tid,)).fetchone()
             claimed=db.execute("SELECT 1 FROM events WHERE task_id=? AND delivery='claimed' LIMIT 1",(tid,)).fetchone()
-        return {"task_id":tid,"watcher_exit":result,
-                "state":row["state"] if row else "missing",
-                "ended":bool(row and row["ended"]),
-                "delivery_pending_or_unknown":bool(claimed)}
+        observation={"task_id":tid,"watcher_exit":result,
+                     "state":row["state"] if row else "missing",
+                     "ended":bool(row and row["ended"]),
+                     "delivery_pending_or_unknown":bool(claimed)}
+        record_queue_recovery_outcome(item,observation)
+        return observation
     eligible=[item for item in plan if item["decision"]=="recoverable"]
     with ThreadPoolExecutor(max_workers=parallel) as pool:
         results=list(pool.map(observe,eligible))
@@ -863,6 +917,8 @@ def recovery_cycle(a):
                               "state":row["state"] if row else "missing",
                               "ended":bool(row and row["ended"]),
                               "delivery_pending_or_unknown":bool(unresolved)})
+    queued=queue_recovery_plan(a.limit,reserve=True)
+    result["queued"]=queued
     queued_results=apply_queue_recovery(queued,a.watch_timeout,a.parallel)
     result.update(scoped_results=scoped_results,queued_results=queued_results)
     emit(result)
