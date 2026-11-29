@@ -33,7 +33,7 @@ conflict. Do not create duplicate native observers. Codex's supported hook
 review is still required.
 
 The two stable Python launchers validate the selected release before dispatch,
-and pin that release for the invocation. State lives in the installation's
+and pin that release for the invocation. The launcher checks the bootstrap helper hash before executing its exact source bytes. Missing, corrupted or unloadable helpers return neutral output for native hooks. State lives in the installation's
 notification-state directory; the dispatcher overrides inherited state-directory
 settings. Agent configuration points to the stable launcher, not a versioned
 directory. Do not invoke payload scripts directly or edit staged releases.
@@ -72,7 +72,7 @@ access, credential handling, service registration or changes to PATH occur.
 
 ## Acceptance
 
-Twelve automated runtime tests cover initialization, staging, activation,
+Fifteen automated runtime tests cover initialization, staging, activation,
 rollback, locking, generation conflicts, damaged payloads, stable hook
 registration and in-flight version pinning. A disposable Windows installation
 also exercised the actual compiled helper, SQLite state continuity, all

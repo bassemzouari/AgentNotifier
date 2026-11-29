@@ -154,6 +154,38 @@ print(json.dumps({{"state":os.environ["AGENT_NOTIFIER_STATE_DIR"],
             self.assertNotEqual(child.returncode, 0)
         self.assertEqual(m.activate(self.root, "0.2.0-dev.1", 1)["generation"], 1)
 
+    def test_missing_helper_hook_is_neutral(self):
+        self.first()
+        (self.root / "bin/_agent_runtime.py").unlink()
+        self.assertNotEqual(self.invoke().returncode, 0)
+        hook = self.invoke("agent_notify_native.py", "hook", "claude", "Stop")
+        self.assertEqual(hook.returncode, 0)
+        self.assertEqual(json.loads(hook.stdout), {})
+
+    def test_tampered_helper_is_not_executed(self):
+        self.first()
+        sentinel = self.base / "unexpected-execution"
+        helper = self.root / "bin/_agent_runtime.py"
+        helper.write_text(f"from pathlib import Path\nPath({str(sentinel)!r}).touch()\n", encoding="utf-8")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        hook = self.invoke("agent_notify_native.py", "hook", "antigravity", "Stop")
+        self.assertEqual(hook.returncode, 0)
+        self.assertEqual(json.loads(hook.stdout), {"decision": "stop"})
+        self.assertFalse(sentinel.exists())
+
+    def test_invalid_helper_with_matching_hash_is_neutral(self):
+        self.first()
+        helper = self.root / "bin/_agent_runtime.py"
+        helper.write_text("invalid python!", encoding="utf-8")
+        path = self.root / store.MARKER
+        marker = json.loads(path.read_text(encoding="utf-8"))
+        marker["bootstrap"]["_agent_runtime.py"] = store.hash_file(helper)
+        path.write_text(json.dumps(marker), encoding="utf-8")
+        self.assertNotEqual(self.invoke().returncode, 0)
+        hook = self.invoke("agent_notify_native.py", "hook", "claude", "Stop")
+        self.assertEqual(hook.returncode, 0)
+        self.assertEqual(json.loads(hook.stdout), {})
+
     def test_duplicate_pointer_refused(self):
         self.first()
         path = self.root / "current.json"
