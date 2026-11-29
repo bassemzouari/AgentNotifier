@@ -25,3 +25,9 @@ older turn cannot reopen it or terminate a newer turn. Existing databases
 seed the currently retained identity on first observation; previously
 discarded historical identities cannot be recovered. Events without a stable
 turn identity still have the original session-sequence limitations.
+
+Detached ACPX queue monitoring persists a submission intent before dispatch and
+correlates acknowledged record/request IDs with passive journal events. The
+watcher is a bounded separate process. Recovery observes the existing request;
+it never resubmits. The additive queued_requests table preserves older runtime
+compatibility. See detached-acpx.md for protocol scope and limitations.

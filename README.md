@@ -45,6 +45,8 @@ State defaults to the ignored notification-state directory relative to this
 checkout. Override it with AGENT_NOTIFIER_STATE_DIR for a separate local data
 directory. Never point development or CI at production state.
 
+For detached ACPX submissions and recovery, see [queue monitoring](docs/detached-acpx.md).
+
 See [architecture](docs/architecture.md), [acceptance](docs/acceptance.md),
 [development roadmap](docs/roadmap.md), and [security](SECURITY.md).
 

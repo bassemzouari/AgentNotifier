@@ -40,3 +40,15 @@ intervention, cancellation and authentication-event acceptance; detached ACPX,
 arbitrary IDE/desktop integration, restart behavior, notification banners and
 dedicated identity. Prior production tests do not establish general zero-loss
 migration or universal agent compatibility. This is a private prerelease.
+
+## Detached ACPX development acceptance
+
+80 local tests passed. Two distinct detached Claude requests in a single
+owned session each settled from the matching journal terminal event with
+one history-confirmed notification. A third request verified watcher
+timeout, uncertainty notification, reattachment to the same request,
+completion notification and duplicate-free replay. All fixture sessions
+were closed. Independent review identified acknowledgement persistence
+and submission deadline defects; both corrected and regression-tested.
+Other adapters, pre-dispatch cancellation, reboot recovery and cross-source
+deduplication remain unaccepted.
