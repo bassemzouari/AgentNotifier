@@ -1,0 +1,15 @@
+# Roadmap
+
+| Milestone | Goal |
+| --- | --- |
+| v0.1.0 | Isolated source baseline, Git, tests, Windows CI |
+| v0.2.0 | Finish native integrations and operational acceptance |
+| v0.3.0 | Detached ACPX tracking with exact request correlation |
+| v0.4.0 | Cross-source deduplication, recovery and retention |
+| v0.5.0 | Dedicated notification identity and safe actions |
+| v0.6.0 | Portable installation, upgrade and rollback |
+| v1.0.0 | Stable verified release |
+
+Keep changes in feature branches; use separate worktrees for concurrent agents.
+Review code and tests before merging. Deploy only a separately accepted version
+to the operational installation, with rollback and explicit scope.

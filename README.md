@@ -1,0 +1,54 @@
+# AgentNotifier
+
+Local-first native Windows notifications for AI coding agents.
+
+AgentNotifier observes agent turns and process lifecycle events, delivers Windows
+notifications, and maintains a small SQLite task/event store. Substantive coding
+tasks notify by default; routine diagnostics and explicitly muted tasks do not.
+It does not change ChatGPT browser notification behavior.
+
+## Development baseline
+
+This repository extracts the working local implementation into an isolated,
+version-controlled checkout. The production installation is separate. Native
+configuration installation and upgrade tooling are not yet production-ready.
+
+Requirements: Windows 11, Python 3.12+, the Windows .NET Framework compiler and
+WinRT metadata. The core uses Python's standard library. Node.js and the relevant
+agent CLI are needed only for applicable agent execution paths.
+
+From the repository root in PowerShell:
+
+    python scripts/build_toast.py
+    python -m unittest discover -s tests -v
+    python bin/agent-notify.py doctor
+    python bin/agent-notify.py status --active
+
+Tests use temporary databases and synthetic subprocesses; they do not make AI
+requests, modify native agent configuration, or use the operational database.
+The Windows CI runner checks compilation and tests, not visible toast delivery.
+
+## Use the checkout
+
+    python bin/agent-notify.py run --agent codex --headless -- exec "Your task"
+    python bin/agent-notify.py run --agent claude --mode acpx --headless -- claude exec "Your task"
+    python bin/agent-notify.py run --agent claude --mute --headless -- -p "Your task"
+    python bin/agent-notify.py native-status
+    python bin/agent-notify.py preference mute global
+    python bin/agent-notify.py preference unmute global
+
+Use appropriate task-specific permissions and sandbox settings. The wrapper
+does not grant permission. Do not use headless mode for interactive input.
+Process success is not proof of task correctness. For structured turn events
+select the corresponding event filter explicitly.
+
+State defaults to the ignored notification-state directory relative to this
+checkout. Override it with AGENT_NOTIFIER_STATE_DIR for a separate local data
+directory. Never point development or CI at production state.
+
+See [architecture](docs/architecture.md), [acceptance](docs/acceptance.md),
+[development roadmap](docs/roadmap.md), and [security](SECURITY.md).
+
+Native hook recipes and the final OpenCode plugin template are included for
+future installer work. They are not applied by cloning, building, or testing.
+Do not configure a second observer for the same production agent.

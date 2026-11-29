@@ -1,0 +1,219 @@
+"""Native agent event normalization and opt-out policy. No raw payload storage."""
+import argparse
+from contextlib import contextmanager
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+
+ROOT=Path(__file__).resolve().parent.parent
+STATE_DIR = Path(os.environ.get("AGENT_NOTIFIER_STATE_DIR", str(ROOT / "notification-state"))).resolve()
+DB = STATE_DIR / "tasks.sqlite3"
+AGENTS={"codex","claude","copilot","opencode","antigravity"}
+TERMINAL={"turn_completed","turn_failed","turn_stopped","cancelled","execution_timeout","authentication_required"}
+LABELS={"turn_completed":"Agent turn finished", "turn_failed":"Agent turn failed",
+        "turn_stopped":"Agent turn stopped", "cancelled":"Agent reported cancellation",
+        "execution_timeout":"Agent reported timeout", "authentication_required":"Authentication required",
+        "permission_required":"Permission requested", "user_input_required":"User input requested"}
+def now():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+def digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:32]
+def safe_id(value):
+    return isinstance(value,str) and 0<len(value)<=512 and not any(ord(c)<32 for c in value)
+def schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS notification_preferences(
+        scope TEXT NOT NULL, key TEXT NOT NULL, mode TEXT NOT NULL,
+        PRIMARY KEY(scope,key))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS native_sessions(
+        id TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL,
+        sequence INTEGER NOT NULL, token TEXT, active INTEGER NOT NULL,
+        started TEXT, updated TEXT NOT NULL, next_mute INTEGER NOT NULL DEFAULT 0)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS native_events(
+        session TEXT NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL,
+        observed TEXT NOT NULL, delivery TEXT NOT NULL, duration REAL,
+        PRIMARY KEY(session,turn,kind))""")
+def policy_enabled(db,agent,session=None):
+    schema(db)
+    return not db.execute("""SELECT 1 FROM notification_preferences
+       WHERE mode='mute' AND ((scope='global' AND key='*') OR
+       (scope='agent' AND key=?) OR (scope='session' AND key=?)) LIMIT 1""",
+       (agent,session or "")).fetchone()
+@contextmanager
+def connection():
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    db=sqlite3.connect(DB,timeout=5)
+    db.row_factory=sqlite3.Row
+    try:
+        with db:
+            schema(db)
+            yield db
+    finally:
+        db.close()
+def deliver(session,turn,kind,agent,project,duration):
+    tag=digest(session+":"+turn+":"+kind)[:16]
+    body=f"{agent} | {project[:72]} | {session[:12]}"
+    if duration is not None:
+        body+=f" | {duration:.1f}s"
+    result="delivery-failed"
+    try:
+        p=subprocess.run([str(ROOT/"bin/agent-toast.exe"),tag,
+                          "AI agent: "+LABELS[kind],body],capture_output=True,
+                         text=True,timeout=5,creationflags=subprocess.CREATE_NO_WINDOW)
+        if p.returncode==0:
+            result="history-confirmed" if "history-confirmed" in p.stdout else "submitted-not-in-history"
+    except (OSError,subprocess.TimeoutExpired):
+        result="delivery-unknown"
+    with connection() as db:
+        db.execute("UPDATE native_events SET delivery=? WHERE session=? AND turn=? AND kind=?",
+                   (result,session,turn,kind))
+def normalize(agent,event,x):
+    """Return only event identity, event class and project basename; never retain text."""
+    if not isinstance(x,dict) or x.get("agent_id") or x.get("agentId"):
+        return None
+    sid=x.get("session_id") or x.get("sessionId") or x.get("conversationId")
+    if not safe_id(sid): return None
+    cwd=x.get("cwd")
+    if not isinstance(cwd,str):
+        paths=x.get("workspacePaths")
+        cwd=paths[0] if isinstance(paths,list) and paths and isinstance(paths[0],str) else ""
+    project=Path(cwd[:4096]).name[:80] if cwd else "project"
+    project="".join(c for c in project if ord(c)>=32) or "project"
+    turn=x.get("turn_id") or x.get("turnId")
+    if agent=="antigravity":
+        n=x.get("executionNum")
+        turn=str(n) if isinstance(n,int) and n>=0 else None
+    if agent=="opencode":
+        turn=x.get("turn_id")
+    token=digest(turn) if safe_id(turn) else None
+    kind=None
+    if event in ("UserPromptSubmit","userPromptSubmitted","start"):
+        kind="start"
+        # Copilot timestamps and OpenCode message IDs provide dedup for prompt submission.
+        ts=x.get("timestamp")
+        if token is None and isinstance(ts,(int,str)) and len(str(ts))<=80:
+            token=digest(str(ts))
+    elif event in ("Stop","agentStop","complete"):
+        if x.get("stop_hook_active"): return None
+        if agent=="antigravity":
+            if x.get("fullyIdle") is not True or token is None: return None
+            reason=x.get("terminationReason")
+            kind="turn_completed" if reason=="model_stop" else "turn_failed" if reason=="error" else "turn_stopped"
+        else: kind="turn_completed"
+    elif event=="StopFailure":
+        kind="authentication_required" if x.get("error") in ("authentication_failed","cloud_credential_error","oauth_org_not_allowed") else "turn_failed"
+    elif event=="Interrupt": kind="cancelled"
+    elif event=="Notification":
+        t=x.get("notification_type")
+        kind={"permission_prompt":"permission_required","idle_prompt":"user_input_required","elicitation_dialog":"user_input_required"}.get(t) if isinstance(t,str) else None
+    elif event=="PermissionRequest": kind="permission_required"
+    elif event=="sessionEnd":
+        r=x.get("reason")
+        kind={"error":"turn_failed","abort":"cancelled","timeout":"execution_timeout"}.get(r) if isinstance(r,str) else None
+    elif event in ("permission_required","user_input_required","turn_failed","cancelled"):
+        kind=event
+    if kind is None: return None
+    return digest(agent+":"+sid),project,token,kind
+
+def handle(agent,event,x):
+    # Wrapped tasks have a single observer. Explicit muting is inherited by direct children.
+    if os.environ.get("AGENT_NOTIFY_WRAPPED")=="1" or os.environ.get("AGENT_NOTIFY_MUTE")=="1":
+        return
+    normalized=normalize(agent,event,x)
+    if normalized is None: return
+    sid,project,turn_identity,kind=normalized
+    stamp=now()
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("SELECT * FROM native_sessions WHERE id=?",(sid,)).fetchone()
+        if kind=="start":
+            if row and turn_identity is not None and row["token"]==turn_identity: return
+            # A duplicate start without a token during an active turn is not a new turn.
+            if row and turn_identity is None and row["active"]: return
+            sequence=(row["sequence"] if row else 0)+1
+            db.execute("""INSERT INTO native_sessions(id,agent,project,sequence,token,active,started,updated)
+                VALUES(?,?,?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET
+                project=excluded.project,sequence=excluded.sequence,token=excluded.token,
+                active=1,started=excluded.started,updated=excluded.updated""",
+                (sid,agent,project,sequence,turn_identity,stamp,stamp))
+            return
+        # Codex and Antigravity have stable terminal identities even without a start hook.
+        if not row or (not row["active"] and turn_identity is not None and turn_identity!=row["token"] and agent in ("codex","antigravity")):
+            if turn_identity is None or agent not in ("codex","antigravity"): return
+            sequence=(row["sequence"] if row else 0)+1
+            db.execute("""INSERT INTO native_sessions(id,agent,project,sequence,token,active,started,updated)
+                 VALUES(?,?,?,?,?,1,NULL,?) ON CONFLICT(id) DO UPDATE SET
+                 project=excluded.project,sequence=excluded.sequence,token=excluded.token,
+                 active=1,started=NULL,updated=excluded.updated""",(sid,agent,project,sequence,turn_identity,stamp))
+            row=db.execute("SELECT * FROM native_sessions WHERE id=?",(sid,)).fetchone()
+        if not row["active"]: return
+        if agent=="codex" and turn_identity is not None and row["token"] not in (None,turn_identity): return
+        # Use sequence as the common identity; a single terminal outcome closes it.
+        turn=str(row["sequence"])
+        terminal=kind in TERMINAL
+        enabled=policy_enabled(db,agent,sid) and not row["next_mute"]
+        duration=None
+        if row["started"]:
+            duration=round(max(0,(dt.datetime.fromisoformat(stamp)-dt.datetime.fromisoformat(row["started"])).total_seconds()),2)
+        inserted=db.execute("INSERT OR IGNORE INTO native_events VALUES(?,?,?,?,?,?)",
+                    (sid,turn,kind,stamp,"claimed" if enabled else "muted",duration)).rowcount
+        if not inserted: return
+        if terminal:
+            db.execute("UPDATE native_sessions SET active=0,updated=?,next_mute=0 WHERE id=?",(stamp,sid))
+        else:
+            db.execute("UPDATE native_sessions SET updated=? WHERE id=?",(stamp,sid))
+    if enabled: deliver(sid,turn,kind,agent,project,duration)
+def preference(a):
+    with connection() as db:
+        if a.scope=="global": key="*"
+        else: key=a.key
+        if not key or len(key)>80: raise ValueError("Invalid scope key")
+        if a.scope=="session" and not re.fullmatch("[a-f0-9]{32}",key): raise ValueError("Use session ID from status")
+        if a.scope=="agent" and not re.fullmatch("[a-z0-9_-]{1,40}",key): raise ValueError("Invalid agent")
+        if a.mode=="next-mute":
+            if a.scope!="session": raise ValueError("next-mute requires session")
+            changed=db.execute("UPDATE native_sessions SET next_mute=1 WHERE id=?",(key,)).rowcount
+            if not changed: raise ValueError("Unknown session")
+        elif a.mode=="unmute":
+            db.execute("DELETE FROM notification_preferences WHERE scope=? AND key=?",(a.scope,key))
+            if a.scope=="session": db.execute("UPDATE native_sessions SET next_mute=0 WHERE id=?",(key,))
+        else:
+            db.execute("INSERT OR REPLACE INTO notification_preferences VALUES(?,?,?)",(a.scope,key,"mute"))
+    print(json.dumps({"scope":a.scope,"key":key,"mode":a.mode}))
+def status(a):
+    with connection() as db:
+        rows=[dict(r) for r in db.execute("SELECT * FROM native_sessions ORDER BY updated DESC LIMIT ?",(max(1,min(500,a.limit)),))]
+        for r in rows:
+            r["enabled"]=policy_enabled(db,r["agent"],r["id"]) and not r["next_mute"]
+            r["events"]=[dict(e) for e in db.execute("SELECT turn,kind,observed,delivery,duration FROM native_events WHERE session=? ORDER BY observed DESC LIMIT 20",(r["id"],))]
+        prefs=[dict(r) for r in db.execute("SELECT * FROM notification_preferences")]
+    print(json.dumps({"sessions":rows,"preferences":prefs},ensure_ascii=True))
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    sub=p.add_subparsers(dest="cmd",required=True)
+    h=sub.add_parser("hook"); h.add_argument("agent",choices=sorted(AGENTS)); h.add_argument("event")
+    s=sub.add_parser("status"); s.add_argument("--limit",type=int,default=30)
+    c=sub.add_parser("preference"); c.add_argument("mode",choices=["mute","unmute","next-mute"]); c.add_argument("scope",choices=["global","agent","session"]); c.add_argument("key",nargs="?")
+    a=p.parse_args()
+    if a.cmd=="hook":
+        try:
+            raw=sys.stdin.buffer.read(4*1024*1024+1)
+            if len(raw)<=4*1024*1024:
+                handle(a.agent,a.event,json.loads(raw))
+        except (OSError,ValueError,TypeError,sqlite3.Error):
+            pass # Observational only; never affect permissions or prompt decisions.
+        print('{"decision":"stop"}' if a.agent=="antigravity" else "{}")
+        return 0
+    try:
+        if a.cmd=="status": status(a)
+        else: preference(a)
+        return 0
+    except (OSError,ValueError,sqlite3.Error) as e:
+        print(json.dumps({"error":type(e).__name__}),file=sys.stderr)
+        return 1
+if __name__=="__main__": sys.exit(main())

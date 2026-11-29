@@ -1,0 +1,284 @@
+"""Local Windows acceptance suite. No AI calls, no new configuration."""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+SCRIPT=Path(__file__).resolve().parents[1]/"bin/agent-notify.py"
+sys.path.insert(0,str(SCRIPT.parent))
+spec=importlib.util.spec_from_file_location("agent_notify",SCRIPT)
+m=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+# Subprocess fixtures and in-process tests use a fresh database, never a user's
+# operational state. This also prevents test state leaking between CI runs.
+def setUpModule():
+    global _suite_tmp, _suite_env, _old_dbs
+    _suite_tmp=tempfile.TemporaryDirectory(prefix="agent-notifier-tests-")
+    _suite_env=patch.dict(os.environ,{"AGENT_NOTIFIER_STATE_DIR":_suite_tmp.name,
+                                     "AGENT_NOTIFY_MUTE":"0","AGENT_NOTIFY_WRAPPED":"0"})
+    _suite_env.start()
+    _old_dbs=(m.DB,m.native.DB)
+    m.DB=m.native.DB=Path(_suite_tmp.name)/"tasks.sqlite3"
+
+def tearDownModule():
+    m.DB,m.native.DB=_old_dbs
+    _suite_env.stop()
+    _suite_tmp.cleanup()
+
+def command(*args):
+    return [sys.executable,str(SCRIPT),*args]
+
+def call(*args):
+    p=subprocess.run(command(*args),capture_output=True,text=True,timeout=20)
+    return p
+
+def first_id(p):
+    return json.loads(p.stderr.readline())["task_id"]
+
+def status(tid):
+    r=call("status","--id",tid)
+    if r.returncode: raise RuntimeError("Status failed")
+    return json.loads(r.stdout)[0]
+
+def process(*args):
+    return subprocess.Popen(command(*args),stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                            text=True,stdin=subprocess.DEVNULL)
+
+class UnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.old=m.DB
+        m.DB=Path(self.tmp.name)/"tasks.sqlite3"
+    def tearDown(self):
+        m.DB=self.old
+        self.tmp.cleanup()
+    def task(self,notify=True,events=m.DEFAULT_EVENTS):
+        return m.new_task(argparse.Namespace(agent="fixture",cwd=self.tmp.name,notify=notify,events=events),"native")
+    def test_at_most_once(self):
+        tid=self.task()
+        with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"history-confirmed","")) as toast:
+            m.event(tid,"process_succeeded",0)
+            m.event(tid,"process_succeeded",0)
+            self.assertEqual(toast.call_count,1)
+        with m.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0],1)
+    def test_muted_and_filter(self):
+        with patch.object(m.subprocess,"run") as toast:
+            m.event(self.task(False),"process_succeeded",0)
+            m.event(self.task(True,"process_failed"),"process_succeeded",0)
+            self.assertEqual(toast.call_count,0)
+    def test_no_raw_output_storage(self):
+        tid=self.task(False)
+        with m.connection() as db:
+            names=[r[1] for r in db.execute("PRAGMA table_info(tasks)")]
+            self.assertFalse(set(names)&{"args","prompt","output","response","env","command"})
+        m.event(tid,"process_failed",7)
+    def test_event_classifier(self):
+        self.assertEqual(m.classify("acpx",3),"execution_timeout")
+        self.assertEqual(m.classify("native",3),"process_failed")
+        self.assertEqual(m.classify("native",0),"process_succeeded")
+    def test_duplicate_turn_and_next_only(self):
+        tid=self.task(True,"turn_completed")
+        with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"history-confirmed","")) as toast:
+            m.event(tid,"turn_completed",final=False,key="turn_completed:1",disable_after=True)
+            m.event(tid,"turn_completed",final=False,key="turn_completed:1",disable_after=True)
+            m.event(tid,"turn_completed",final=False,key="turn_completed:2",disable_after=True)
+            self.assertEqual(toast.call_count,1)
+        with m.connection() as db:
+            row=db.execute("SELECT enabled,ended FROM tasks WHERE id=?",(tid,)).fetchone()
+            self.assertEqual(row["enabled"],0)
+            self.assertIsNone(row["ended"])
+    def test_structured_acpx_cancelled(self):
+        tid=self.task(False)
+        class Fake:
+            stdout=iter(['{"jsonrpc":"2.0","id":7,"method":"session/prompt"}',
+                         '{"jsonrpc":"2.0","id":7,"result":{"stopReason":"cancelled"}}'])
+            def wait(self): return 0
+        result=m.structured_result(Fake(),argparse.Namespace(mode="acpx",agent="claude",forward_output=False),tid)
+        self.assertEqual(result,(0,"cancelled"))
+
+class IntegrationTests(unittest.TestCase):
+    def test_concurrent_muted_and_disarm(self):
+        with tempfile.TemporaryDirectory() as d:
+            a=process("run","--agent","fixture","--cwd",d,"--notify","--headless","--",
+                      "-c","import time;time.sleep(3);raise SystemExit(7)")
+            b=process("run","--agent","fixture","--cwd",d,"--headless","--",
+                      "-c","import time;time.sleep(3)")
+            aid=first_id(a); bid=first_id(b)
+            self.assertNotEqual(aid,bid)
+            self.assertEqual(call("disable",aid).returncode,0)
+            a.communicate(timeout=15); b.communicate(timeout=15)
+            self.assertEqual(a.returncode,7); self.assertEqual(b.returncode,0)
+            self.assertEqual(status(aid)["events"][0]["delivery"],"muted")
+            self.assertEqual(status(bid)["events"][0]["delivery"],"muted")
+    def test_attach_identity_and_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            child=subprocess.Popen([sys.executable,"-c","import time;time.sleep(4);raise SystemExit(9)"],
+                                   cwd=d,stdin=subprocess.DEVNULL)
+            try:
+                info=json.loads(call("identify",str(child.pid)).stdout)
+                wrong=call("attach","--agent","fixture","--cwd",d,"--pid",str(child.pid),
+                           "--creation","0","--image",info["image"])
+                self.assertNotEqual(wrong.returncode,0)
+                monitor=process("attach","--agent","fixture","--cwd",d,"--pid",str(child.pid),
+                                "--creation",info["creation"],"--image",info["image"])
+                tid=first_id(monitor)
+                duplicate=call("attach","--agent","fixture","--cwd",d,"--pid",str(child.pid),
+                               "--creation",info["creation"],"--image",info["image"])
+                self.assertEqual(duplicate.returncode,0)
+                self.assertEqual(json.loads(duplicate.stdout)["task_id"],tid)
+                self.assertEqual(json.loads(duplicate.stdout)["event"],"already_monitored")
+                monitor.communicate(timeout=15); child.wait(timeout=10)
+                state=status(tid)
+                self.assertEqual(state["exit_code"],9)
+                self.assertEqual(state["state"],"process_failed")
+                self.assertEqual(state["events"][0]["delivery"],"muted")
+            finally:
+                if child.poll() is None: child.terminate(); child.wait()
+    def test_recover_lost_monitor(self):
+        with tempfile.TemporaryDirectory() as d:
+            p=process("run","--agent","fixture","--cwd",d,"--headless","--",
+                      "-c","import time;time.sleep(5)")
+            tid=first_id(p)
+            deadline=time.monotonic()+2
+            state=status(tid)
+            while not state.get("pid") and time.monotonic()<deadline:
+                time.sleep(.05)
+                state=status(tid)
+            self.assertTrue(state.get("pid"))
+            # Terminate only the synthetic monitor, not its target.
+            p.terminate()
+            p.wait(timeout=5)
+            p.stdout.close(); p.stderr.close()
+            state=status(tid)
+            self.assertEqual(state["observed_state"],"monitor_lost_child_running")
+            info=json.loads(call("identify",str(state["pid"])).stdout)
+            recovery=process("attach","--agent","fixture","--cwd",d,"--pid",str(state["pid"]),
+                             "--creation",info["creation"],"--image",info["image"])
+            self.assertEqual(first_id(recovery),tid)
+            recovery.communicate(timeout=15)
+            self.assertEqual(status(tid)["state"],"process_succeeded")
+
+    def test_enable_during_execution(self):
+        # Select a nonmatching event so enabling is tested without adding a toast.
+        with tempfile.TemporaryDirectory() as d:
+            p=process("run","--agent","fixture","--cwd",d,"--headless","--events","process_failed","--",
+                      "-c","import time;time.sleep(3)")
+            tid=first_id(p)
+            self.assertEqual(call("enable",tid).returncode,0)
+            p.communicate(timeout=15)
+            self.assertEqual(status(tid)["enabled"],1)
+            self.assertEqual(status(tid)["events"][0]["delivery"],"muted")
+    def test_no_prompt_in_db(self):
+        with tempfile.TemporaryDirectory() as d:
+            marker="PRIVATE_FIXTURE_MARKER_3B7E8CD1"
+            p=process("run","--agent","fixture","--cwd",d,"--headless","--",
+                      "-c","print("+repr(marker)+")")
+            tid=first_id(p)
+            p.communicate(timeout=15)
+            self.assertNotIn(marker,json.dumps(status(tid)))
+            self.assertNotIn(marker.encode(),m.DB.read_bytes())
+
+class NativePolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.old=m.native.DB
+        m.native.DB=Path(self.tmp.name)/"tasks.sqlite3"
+        self.env=patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"0","AGENT_NOTIFY_MUTE":"0"})
+        self.env.start()
+        self.toast=patch.object(m.native,"deliver")
+        self.deliver=self.toast.start()
+    def tearDown(self):
+        self.toast.stop()
+        self.env.stop()
+        m.native.DB=self.old
+        self.tmp.cleanup()
+    def payload(self,session="fixture-session",turn=None):
+        x={"session_id":session,"cwd":self.tmp.name,
+           "prompt":"PRIVATE_NATIVE_MARKER_83DF","last_assistant_message":"PRIVATE_NATIVE_MARKER_83DF"}
+        if turn is not None: x["turn_id"]=turn
+        return x
+    def test_native_default_and_duplicate(self):
+        x=self.payload()
+        m.native.handle("claude","UserPromptSubmit",x)
+        m.native.handle("claude","Stop",x)
+        m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,1)
+        with m.native.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM native_events").fetchone()[0],1)
+        self.assertNotIn(b"PRIVATE_NATIVE_MARKER_83DF",m.native.DB.read_bytes())
+    def test_global_agent_session_and_next_mute(self):
+        x=self.payload()
+        m.native.handle("claude","UserPromptSubmit",x)
+        sid=m.native.digest("claude:"+x["session_id"])
+        with m.native.connection() as db:
+            db.execute("INSERT INTO notification_preferences VALUES('global','*','mute')")
+        m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,0)
+        with m.native.connection() as db:
+            db.execute("DELETE FROM notification_preferences")
+            db.execute("UPDATE native_sessions SET next_mute=1 WHERE id=?",(sid,))
+        m.native.handle("claude","UserPromptSubmit",x)
+        m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,0)
+        m.native.handle("claude","UserPromptSubmit",x)
+        m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,1)
+        with m.native.connection() as db:
+            db.execute("INSERT INTO notification_preferences VALUES('agent','claude','mute')")
+        m.native.handle("claude","UserPromptSubmit",x)
+        m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,1)
+        y=self.payload("other",turn="1")
+        m.native.handle("codex","UserPromptSubmit",y)
+        m.native.handle("codex","Stop",y)
+        self.assertEqual(self.deliver.call_count,2)
+        with m.native.connection() as db:
+            db.execute("DELETE FROM notification_preferences")
+            db.execute("INSERT INTO notification_preferences VALUES('session',?,'mute')",(sid,))
+        m.native.handle("claude","UserPromptSubmit",x)
+        m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,2)
+    def test_wrapper_suppresses_native_duplicates(self):
+        x=self.payload()
+        with patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"1"}):
+            m.native.handle("claude","UserPromptSubmit",x)
+            m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,0)
+        with m.native.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM native_sessions").fetchone()[0],0)
+    def test_intervention_and_completion_distinct(self):
+        x=self.payload()
+        m.native.handle("claude","UserPromptSubmit",x)
+        x["notification_type"]="permission_prompt"
+        m.native.handle("claude","Notification",x)
+        m.native.handle("claude","Notification",x)
+        m.native.handle("claude","Stop",x)
+        x["notification_type"]="idle_prompt"
+        m.native.handle("claude","Notification",x)
+        self.assertEqual(self.deliver.call_count,2)
+    def test_antigravity_fully_idle_only(self):
+        x={"conversationId":"fixture","executionNum":0,"fullyIdle":False,"terminationReason":"model_stop"}
+        m.native.handle("antigravity","Stop",x)
+        self.assertEqual(self.deliver.call_count,0)
+        x["fullyIdle"]=True
+        m.native.handle("antigravity","Stop",x)
+        m.native.handle("antigravity","Stop",x)
+        self.assertEqual(self.deliver.call_count,1)
+    def test_diagnostic_classifier(self):
+        for agent,args in [("codex",["--version"]),("claude",["--help"]),("opencode",["debug","paths"])]:
+            self.assertTrue(m.routine_diagnostic(argparse.Namespace(agent=agent,args=args,mode="native")))
+        self.assertTrue(m.routine_diagnostic(argparse.Namespace(agent="codex",args=["codex","sessions","list"],mode="acpx")))
+        self.assertFalse(m.routine_diagnostic(argparse.Namespace(agent="codex",args=["exec","review"],mode="native")))
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,555 @@
+"""Local default-enabled coding-agent lifecycle monitoring. No prompt/output persistence."""
+import argparse
+import ctypes as C
+from contextlib import contextmanager
+from ctypes import wintypes as W
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import uuid
+import agent_notify_native as native
+
+ROOT = Path(__file__).resolve().parent.parent
+STATE_DIR = Path(os.environ.get("AGENT_NOTIFIER_STATE_DIR", str(ROOT / "notification-state"))).resolve()
+DB = STATE_DIR / "tasks.sqlite3"
+PROCESS_EVENTS = ("process_succeeded", "process_failed", "infrastructure_failure",
+                  "execution_timeout", "cancelled", "monitor_interrupted")
+TURN_EVENTS = ("turn_completed", "turn_failed", "turn_stopped",
+               "permission_required", "user_input_required", "authentication_required")
+EVENTS = PROCESS_EVENTS + TURN_EVENTS
+DEFAULT_EVENTS = ",".join(PROCESS_EVENTS)
+K = C.WinDLL("kernel32", use_last_error=True)
+K.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+K.OpenProcess.restype = W.HANDLE
+K.CloseHandle.argtypes = [W.HANDLE]
+K.GetProcessTimes.argtypes = [W.HANDLE] + [C.POINTER(W.FILETIME)] * 4
+K.GetExitCodeProcess.argtypes = [W.HANDLE, C.POINTER(W.DWORD)]
+K.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+K.WaitForSingleObject.restype = W.DWORD
+K.QueryFullProcessImageNameW.argtypes = [W.HANDLE,W.DWORD,W.LPWSTR,C.POINTER(W.DWORD)]
+K.QueryFullProcessImageNameW.restype = W.BOOL
+
+def utc():
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+def emit(value, stream=sys.stdout):
+    print(json.dumps(value, ensure_ascii=True), file=stream, flush=True)
+
+@contextmanager
+def connection():
+    DB.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(DB, timeout=15)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+      CREATE TABLE IF NOT EXISTS tasks(
+        id TEXT PRIMARY KEY, agent TEXT NOT NULL, mode TEXT NOT NULL,
+        project TEXT NOT NULL, started TEXT NOT NULL, ended TEXT,
+        state TEXT NOT NULL, enabled INTEGER NOT NULL, filters TEXT NOT NULL,
+        pid INTEGER, creation TEXT, worker_pid INTEGER NOT NULL,
+        worker_creation TEXT NOT NULL, exit_code INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS events(
+        task_id TEXT NOT NULL, kind TEXT NOT NULL, observed TEXT NOT NULL,
+        delivery TEXT NOT NULL, PRIMARY KEY(task_id,kind)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS one_active_monitor_per_process
+        ON tasks(pid,creation) WHERE ended IS NULL AND pid IS NOT NULL AND creation IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS hook_state(
+        task_id TEXT PRIMARY KEY, turn_no INTEGER NOT NULL, next_only INTEGER NOT NULL
+      );
+    """)
+    native.schema(db)
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+class Handle:
+    def __init__(self,pid):
+        self.h = K.OpenProcess(0x101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
+        if not self.h:
+            raise OSError(C.get_last_error(), "OpenProcess")
+        try:
+            times = [W.FILETIME() for _ in range(4)]
+            if not K.GetProcessTimes(self.h, *(C.byref(t) for t in times)):
+                raise OSError(C.get_last_error(), "GetProcessTimes")
+            self.creation = str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+            buf = C.create_unicode_buffer(32768)
+            size = W.DWORD(len(buf))
+            if not K.QueryFullProcessImageNameW(self.h, 0, buf, C.byref(size)):
+                raise OSError(C.get_last_error(), "QueryFullProcessImageNameW")
+            self.image = buf.value
+        except BaseException:
+            self.close()
+            raise
+    def close(self):
+        if self.h:
+            K.CloseHandle(self.h)
+            self.h = None
+    def __enter__(self):
+        return self
+    def __exit__(self,*args):
+        self.close()
+    def running(self):
+        result = K.WaitForSingleObject(self.h, 0)
+        if result not in (0,258):
+            raise OSError(C.get_last_error(), "WaitForSingleObject")
+        return result == 258
+    def wait(self):
+        # Bounded handle waits allow keyboard interruption. No process enumeration.
+        while True:
+            result = K.WaitForSingleObject(self.h, 1000)
+            if result == 0:
+                break
+            if result != 258:
+                raise OSError(C.get_last_error(), "WaitForSingleObject")
+        code = W.DWORD()
+        if not K.GetExitCodeProcess(self.h, C.byref(code)):
+            raise OSError(C.get_last_error(), "GetExitCodeProcess")
+        return code.value
+
+def new_task(a, mode):
+    tid = uuid.uuid4().hex
+    with Handle(os.getpid()) as worker, connection() as db:
+        db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (tid,a.agent,mode,str(Path(a.cwd).resolve()),utc(),None,"starting",
+                    int(a.notify),a.events,None,None,os.getpid(),worker.creation,None))
+    return tid
+
+def mark_running(tid,pid,creation):
+    with connection() as db:
+        db.execute("UPDATE tasks SET pid=?,creation=?,state='running' WHERE id=?",
+                   (pid,creation,tid))
+
+def event(tid,kind,code=None,final=True,key=None,disable_after=False):
+    key = key or kind
+    # Transaction claims event before external side effect. No retries after ambiguous delivery.
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM tasks WHERE id=?",(tid,)).fetchone()
+        if row is None:
+            raise ValueError("Unknown task")
+        if row["ended"] is not None:
+            return
+        enabled = bool(row["enabled"]) and kind in row["filters"].split(",") and native.policy_enabled(db,row["agent"])
+        delivery = "claimed" if enabled else "muted"
+        inserted = db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?)",
+                              (tid,key,utc(),delivery)).rowcount
+        if not inserted:
+            return
+        if final:
+            db.execute("UPDATE tasks SET state=?,ended=?,exit_code=? WHERE id=?",
+                       (kind,utc(),code,tid))
+        if disable_after:
+            db.execute("UPDATE tasks SET enabled=0 WHERE id=?",(tid,))
+    if not enabled:
+        return
+    label = {"process_succeeded":"Process exited successfully",
+             "process_failed":"Process failed",
+             "execution_timeout":"ACPX response timed out",
+             "cancelled":"ACPX reported cancellation",
+             "infrastructure_failure":"Monitoring or launch failed",
+             "monitor_interrupted":"Monitor interrupted; task outcome unknown",
+             "turn_completed":"Agent turn ending/completed (not verified task success)",
+             "turn_stopped":"Agent turn ended without normal completion",
+             "turn_failed":"Agent turn failed",
+             "permission_required":"Agent reports a permission prompt",
+             "user_input_required":"Agent reports user input requested",
+             "authentication_required":"Agent reports authentication failure"}[kind]
+    project = Path(row["project"]).name or "project"
+    # Do not put raw prompt, arguments, terminal output or arbitrary event text in toast.
+    body = f"{row['agent']} | {project[:80]} | {tid[:12]}"
+    tag = hashlib.sha256((tid+":"+key).encode()).hexdigest()[:16]
+    toast = ROOT / "bin/agent-toast.exe"
+    result = "delivery-failed"
+    try:
+        p = subprocess.run([str(toast),tag,"AI agent: "+label,body],
+                           capture_output=True,text=True,timeout=15,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+        if p.returncode == 0:
+            result = "history-confirmed" if "history-confirmed" in p.stdout else "submitted-not-in-history"
+    except (OSError,subprocess.TimeoutExpired):
+        result = "delivery-unknown"
+    with connection() as db:
+        db.execute("UPDATE events SET delivery=? WHERE task_id=? AND kind=?",
+                   (result,tid,key))
+
+def exe(name):
+    p = shutil.which(name)
+    if not p:
+        raise FileNotFoundError(name)
+    return str(Path(p).resolve())
+
+def command(a,tid):
+    args = a.args
+    if args and args[0] == "--":
+        args = args[1:]
+    if a.mode == "acpx":
+        if "--no-wait" in args:
+            raise ValueError("Queue acknowledgement is not a completed task; --no-wait unsupported")
+        entry = Path(exe("acpx.cmd")).parent/"node_modules/acpx/dist/cli.js"
+        if not entry.is_file():
+            raise FileNotFoundError("Installed ACPX entry point")
+        if a.structured:
+            if any(x=="--format" or x.startswith("--format=") for x in args):
+                raise ValueError("Structured mode controls ACPX output format")
+            if a.agent not in args or not any(x in args for x in ("exec","prompt")):
+                raise ValueError("Structured ACPX requires an explicit matching exec/prompt")
+            args = ["--format","json",*args]
+        return [exe("node.exe"),str(entry),*args]
+    if a.agent == "codex":
+        entry = Path(exe("codex.cmd")).parent/"node_modules/@openai/codex/bin/codex.js"
+        if not entry.is_file():
+            raise FileNotFoundError("Installed Codex entry point")
+        if a.structured:
+            if "exec" not in args:
+                raise ValueError("Structured Codex requires exec")
+            if "--json" not in args:
+                pos=args.index("exec")+1
+                args=[*args[:pos],"--json",*args[pos:]]
+        return [exe("node.exe"),str(entry),*args]
+    if a.agent == "opencode":
+        entry = Path(exe("opencode.cmd")).parent/"node_modules/opencode-ai/bin/opencode.exe"
+        if not entry.is_file():
+            raise FileNotFoundError("Installed OpenCode entry point")
+        return [str(entry),*args]
+    names = {"claude":"claude.exe","copilot":"copilot.exe","antigravity":"agy.exe"}
+    if a.agent == "fixture":
+        return [sys.executable,*args]
+    if a.turn_hooks:
+        if any(x=="--settings" or x.startswith("--settings=") for x in args):
+            raise ValueError("Existing --settings must not be overwritten")
+        handler={"type":"command","command":sys.executable,
+                 "args":[str(Path(__file__).resolve()),"hook"],
+                 "timeout":15,"onFailure":"continue"}
+        hooks={name:[{"hooks":[handler]}] for name in
+               ("UserPromptSubmit","Stop","StopFailure","Notification")}
+        args=["--settings",json.dumps({"hooks":hooks},ensure_ascii=True),*args]
+        with connection() as db:
+            db.execute("INSERT INTO hook_state VALUES(?,?,?)",(tid,0,int(a.next_turn)))
+    return [exe(names[a.agent]),*args]
+
+def classify(mode, code):
+    if code == 0:
+        return "process_succeeded"
+    if mode == "acpx" and code == 3:
+        return "execution_timeout"
+    # Other nonzero results are deliberately not guessed to be cancellation/auth.
+    return "process_failed"
+
+def structured_result(p,a,tid):
+    prompt_ids=set()
+    terminal=None
+    for line in p.stdout:
+        if a.forward_output:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        try:
+            x=json.loads(line)
+        except (ValueError,TypeError):
+            continue
+        if not isinstance(x,dict):
+            continue
+        kind=None
+        if a.mode=="acpx" and x.get("jsonrpc")=="2.0":
+            ident=x.get("id")
+            if not isinstance(ident,(int,str)):
+                continue
+            if x.get("method")=="session/prompt":
+                prompt_ids.add(ident)
+            elif ident in prompt_ids and "method" not in x:
+                result=x.get("result")
+                reason=result.get("stopReason") if isinstance(result,dict) else None
+                if reason=="end_turn":
+                    kind="turn_completed"
+                elif reason=="cancelled":
+                    terminal="cancelled"
+                    kind="turn_stopped"
+                elif reason in ("max_tokens","max_turn_requests","refusal"):
+                    kind="turn_stopped"
+                elif "error" in x:
+                    kind="turn_failed"
+                prompt_ids.discard(ident)
+        elif a.mode=="native" and a.agent=="codex":
+            kind={"turn.completed":"turn_completed",
+                  "turn.failed":"turn_failed"}.get(x.get("type")) if isinstance(x.get("type"),str) else None
+        if kind:
+            event(tid,kind,final=False)
+    return p.wait(),terminal
+
+def hook(a):
+    # Fail open: notification hooks cannot change agent decisions or permissions.
+    try:
+        tid=os.environ.get("AGENT_NOTIFY_TASK_ID","")
+        if len(tid)!=32 or any(c not in "0123456789abcdef" for c in tid):
+            return 0
+        raw=sys.stdin.buffer.read(1024*1024+1)
+        if len(raw)>1024*1024:
+            return 0
+        x=json.loads(raw)
+        if not isinstance(x,dict) or x.get("agent_id"):
+            return 0
+        name=x.get("hook_event_name")
+        with connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT h.*,t.agent,t.ended FROM hook_state h JOIN tasks t ON t.id=h.task_id WHERE h.task_id=?",(tid,)).fetchone()
+            if row is None or row["agent"]!="claude" or row["ended"] is not None:
+                return 0
+            if name=="UserPromptSubmit":
+                db.execute("UPDATE hook_state SET turn_no=turn_no+1 WHERE task_id=?",(tid,))
+                return 0
+            turn=row["turn_no"]
+            next_only=bool(row["next_only"])
+        kind=None
+        terminal=False
+        if name=="Stop":
+            if x.get("stop_hook_active"):
+                return 0
+            kind="turn_completed"; terminal=True
+        elif name=="StopFailure":
+            kind="authentication_required" if x.get("error")=="authentication_failed" else "turn_failed"
+            terminal=True
+        elif name=="Notification":
+            kind={"permission_prompt":"permission_required","idle_prompt":"user_input_required",
+                  "elicitation_dialog":"user_input_required"}.get(x.get("notification_type"))
+        if kind:
+            event(tid,kind,final=False,key=f"{kind}:{turn}",disable_after=next_only and terminal)
+    except (OSError,ValueError,TypeError,sqlite3.Error):
+        # Do not leak payloads, and do not block the agent.
+        pass
+    return 0
+
+def routine_diagnostic(a):
+    args=list(a.args)
+    if args and args[0]=="--": args=args[1:]
+    if args in (["--version"],["-V"],["--help"],["-h"],["version"],["help"]):
+        return True
+    if a.mode=="acpx" and a.agent in args:
+        tail=args[args.index(a.agent)+1:]
+        if tail and tail[0] in ("status","sessions","config","help","cancel","set","set-mode"):
+            return True
+        if tail in (["--help"],["-h"]): return True
+    if a.mode=="native":
+        if len(args)>=1 and args[0] in ("auth","login","logout","mcp","models","plugin","plugins","debug","doctor","update","install","config","completion","help","agent","agents"):
+            return True
+    return False
+
+def run(a):
+    a.notify=(a.agent!="fixture") if a.notify is None else a.notify
+    if routine_diagnostic(a) or os.environ.get("AGENT_NOTIFY_MUTE")=="1":
+        a.notify=False
+    if a.mode=="native" and a.agent not in ("codex","claude","copilot","opencode","antigravity","fixture"):
+        raise ValueError("Unknown direct CLI adapter")
+    if a.mode=="acpx" and a.agent not in a.args:
+        raise ValueError("ACPX invocation must contain the matching agent identifier")
+    if a.structured and (not a.headless or (a.mode=="native" and a.agent!="codex")):
+        raise ValueError("Structured mode requires a headless ACPX or Codex exec")
+    if a.turn_hooks and (a.mode!="native" or a.agent!="claude" or a.structured):
+        raise ValueError("Turn hooks supported only for direct Claude Code")
+    if a.next_turn and not a.turn_hooks:
+        raise ValueError("Next-turn mode requires --turn-hooks; one-shot tasks already scope to one command")
+    if a.turn_hooks and a.events==DEFAULT_EVENTS:
+        a.events="turn_completed,turn_failed,permission_required,user_input_required,authentication_required,process_failed,infrastructure_failure,monitor_interrupted"
+    tid = new_task(a,a.mode)
+    emit({"task_id":tid,"event":"registered"},sys.stderr)
+    try:
+        cmd = command(a,tid)
+        env=os.environ.copy()
+        env.pop("AGENT_NOTIFY_TASK_ID",None)
+        env["AGENT_NOTIFY_WRAPPED"]="1"
+        if not a.notify:
+            env["AGENT_NOTIFY_MUTE"]="1"
+        if a.turn_hooks:
+            env["AGENT_NOTIFY_TASK_ID"]=tid
+        p = subprocess.Popen(cmd,cwd=a.cwd,shell=False,
+                             stdin=subprocess.DEVNULL if a.headless else None,
+                             stdout=subprocess.PIPE if a.structured else None,
+                             text=a.structured,encoding="utf-8" if a.structured else None,
+                             errors="replace" if a.structured else None,env=env)
+        # Popen retains a process handle; process can exit before identity lookup.
+        try:
+            with Handle(p.pid) as h:
+                mark_running(tid,p.pid,h.creation)
+        except OSError:
+            # Already-exited child: Popen still retains its exit status.
+            if p.poll() is None:
+                raise
+        if a.structured:
+            code,terminal=structured_result(p,a,tid)
+        else:
+            code,terminal=p.wait(),None
+        state=classify(a.mode,code) if a.mode=="acpx" and code==3 else (terminal or classify(a.mode,code))
+        event(tid,state,code)
+        emit({"task_id":tid,"exit_code":code,"state":state},sys.stderr)
+        return code
+    except KeyboardInterrupt:
+        event(tid,"monitor_interrupted")
+        return 130
+    except (OSError,ValueError):
+        event(tid,"infrastructure_failure")
+        emit({"task_id":tid,"state":"infrastructure_failure"},sys.stderr)
+        return 1
+
+def process_matches(pid,creation):
+    if pid is None or creation is None:
+        return False
+    try:
+        with Handle(pid) as h:
+            return h.creation==creation and h.running()
+    except OSError:
+        return False
+
+def register_attach(a,h):
+    with Handle(os.getpid()) as worker, connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        existing=db.execute("SELECT * FROM tasks WHERE pid=? AND creation=? AND ended IS NULL",
+                            (a.pid,h.creation)).fetchone()
+        if existing:
+            if process_matches(existing["worker_pid"],existing["worker_creation"]):
+                if a.explicit_notify and a.notify:
+                    db.execute("UPDATE tasks SET enabled=1,filters=? WHERE id=?",
+                               (a.events,existing["id"]))
+                return existing["id"],False
+            # Recover the existing identity instead of sending duplicate notifications.
+            db.execute("UPDATE tasks SET worker_pid=?,worker_creation=?,state='running',mode='attach' WHERE id=?",
+                       (os.getpid(),worker.creation,existing["id"]))
+            if a.explicit_notify and a.notify:
+                db.execute("UPDATE tasks SET enabled=1,filters=? WHERE id=?",
+                           (a.events,existing["id"]))
+            return existing["id"],True
+        tid=uuid.uuid4().hex
+        db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (tid,a.agent,"attach",str(Path(a.cwd).resolve()),utc(),None,"running",
+                    int(a.notify),a.events,a.pid,h.creation,os.getpid(),worker.creation,None))
+        return tid,True
+
+def attach(a):
+    a.explicit_notify=a.notify is True
+    a.notify=(a.agent!="fixture") if a.notify is None else a.notify
+    if os.environ.get("AGENT_NOTIFY_MUTE")=="1": a.notify=False
+    # Expected creation token must be obtained from independent identity inspection.
+    with Handle(a.pid) as h:
+        if h.creation != a.creation or not h.running():
+            raise ValueError("PID identity changed or process already exited")
+        if Path(h.image).name.lower() != a.image.lower():
+            raise ValueError("Process image mismatch")
+        tid,owner=register_attach(a,h)
+        if not owner:
+            emit({"task_id":tid,"event":"already_monitored"})
+            return 0
+        emit({"task_id":tid,"event":"attached"},sys.stderr)
+        try:
+            code = h.wait()
+            event(tid,classify("attach",code),code)
+            emit({"task_id":tid,"exit_code":code,"state":classify("attach",code)})
+            return 0
+        except KeyboardInterrupt:
+            event(tid,"monitor_interrupted")
+            return 130
+        except OSError:
+            event(tid,"infrastructure_failure")
+            return 1
+
+def identity(a):
+    with Handle(a.pid) as h:
+        emit({"pid":a.pid,"creation":h.creation,"image":Path(h.image).name,
+              "running":h.running()})
+
+def status(a):
+    with connection() as db:
+        rows = db.execute("SELECT * FROM tasks WHERE (? IS NULL OR id=?) AND (?=0 OR ended IS NULL) AND (?=0 OR enabled=1) ORDER BY started DESC LIMIT ?",
+                          (a.id,a.id,int(a.active),int(a.monitored),max(1,min(a.limit,1000)))).fetchall()
+        result = []
+        for r in rows:
+            d = dict(r)
+            if r["ended"] is None:
+                live=process_matches(r["worker_pid"],r["worker_creation"])
+                child_live=process_matches(r["pid"],r["creation"])
+                d["child_observed_running"]=child_live
+                d["observed_state"]=r["state"] if live else (
+                    "monitor_lost_child_running" if child_live else "monitor_lost_outcome_unknown")
+            d["events"] = [dict(x) for x in db.execute("SELECT kind,observed,delivery FROM events WHERE task_id=?",(r["id"],))]
+            end = dt.datetime.fromisoformat(r["ended"] or utc())
+            d["duration_seconds"] = round((end-dt.datetime.fromisoformat(r["started"])).total_seconds(),2)
+            result.append(d)
+    emit(result)
+
+def doctor(a):
+    with connection() as db:
+        integrity=db.execute("PRAGMA quick_check").fetchone()[0]
+    emit({"sqlite":integrity,"python":sys.version.split()[0],
+          "toast_helper":(ROOT/"bin/agent-toast.exe").is_file(),
+          "acpx":bool(shutil.which("acpx.cmd")),"node":bool(shutil.which("node.exe")),
+          "state_path":str(DB)})
+    return 0 if integrity=="ok" and (ROOT/"bin/agent-toast.exe").is_file() else 1
+
+def toggle(a):
+    with connection() as db:
+        changed=db.execute("UPDATE tasks SET enabled=? WHERE id=? AND ended IS NULL",
+                           (int(a.enabled),a.id)).rowcount
+    emit({"task_id":a.id,"updated":bool(changed),"enabled":a.enabled})
+    return 0 if changed else 1
+
+def agent_name(value):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}",value):
+        raise argparse.ArgumentTypeError("Agent identifier must be a simple lowercase name")
+    return value
+
+def common(p):
+    p.add_argument("--agent",required=True,type=agent_name)
+    p.add_argument("--cwd",default=os.getcwd())
+    choice=p.add_mutually_exclusive_group()
+    choice.add_argument("--notify",dest="notify",action="store_true",default=None)
+    choice.add_argument("--mute",dest="notify",action="store_false",help="Explicitly mute this execution")
+    p.add_argument("--events",default=DEFAULT_EVENTS, type=filters)
+
+def filters(value):
+    if not set(value.split(",")).issubset(EVENTS):
+        raise argparse.ArgumentTypeError("Unknown event kind")
+    return value
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    sub=p.add_subparsers(required=True)
+    r=sub.add_parser("run"); common(r)
+    r.add_argument("--mode",choices=["native","acpx"],default="native")
+    r.add_argument("--headless",action="store_true",help="Close stdin; for explicit one-shot commands only")
+    r.add_argument("--structured",action="store_true",help="Consume official one-shot NDJSON events; do not forward raw stdout")
+    r.add_argument("--forward-output",action="store_true",help="Explicitly forward raw structured stdout (may contain private content)")
+    r.add_argument("--turn-hooks",action="store_true",help="Per-invocation Claude hooks; no global settings change")
+    r.add_argument("--next-turn",action="store_true",help="Disarm after the next Claude terminal turn hook")
+    h=sub.add_parser("hook"); h.set_defaults(fn=hook)
+    d=sub.add_parser("doctor"); d.set_defaults(fn=doctor)
+    ns=sub.add_parser("native-status"); ns.add_argument("--limit",type=int,default=30); ns.set_defaults(fn=native.status)
+    pref=sub.add_parser("preference")
+    pref.add_argument("mode",choices=["mute","unmute","next-mute"])
+    pref.add_argument("scope",choices=["global","agent","session"])
+    pref.add_argument("key",nargs="?"); pref.set_defaults(fn=native.preference)
+    r.add_argument("args",nargs=argparse.REMAINDER); r.set_defaults(fn=run)
+    t=sub.add_parser("attach"); common(t)
+    t.add_argument("--pid",type=int,required=True)
+    t.add_argument("--creation",required=True); t.add_argument("--image",required=True)
+    t.set_defaults(fn=attach)
+    i=sub.add_parser("identify"); i.add_argument("pid",type=int); i.set_defaults(fn=identity)
+    s=sub.add_parser("status"); s.add_argument("--id"); s.add_argument("--limit",type=int,default=30)
+    s.add_argument("--active",action="store_true"); s.add_argument("--monitored",action="store_true"); s.set_defaults(fn=status)
+    for name,enabled in [("enable",True),("disable",False)]:
+        x=sub.add_parser(name); x.add_argument("id"); x.set_defaults(fn=toggle,enabled=enabled)
+    a=p.parse_args()
+    try:
+        return a.fn(a) or 0
+    except (OSError,ValueError,sqlite3.Error) as e:
+        # Avoid echoing arbitrary user arguments or payloads.
+        emit({"error":type(e).__name__},sys.stderr)
+        return 1
+
+if __name__=="__main__":
+    sys.exit(main())

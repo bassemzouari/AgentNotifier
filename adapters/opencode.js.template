@@ -1,0 +1,49 @@
+import { spawnSync } from 'node:child_process';
+const python = __PYTHON_JSON__;
+const script = __HANDLER_JSON__;
+export const AgentNotifications = async ({ directory, client }) => {
+  const active = new Map();
+  const send = async (kind, sid, token) => {
+    if (!sid || process.env.AGENT_NOTIFY_WRAPPED === '1' || process.env.AGENT_NOTIFY_MUTE === '1') return;
+    // OpenCode's one-shot runner can exit before asynchronous event subscribers settle.
+    // Bounded synchronous delivery ensures the short local notification helper finishes.
+    try {
+      spawnSync(python, [script, 'hook', 'opencode', kind], {
+        input: JSON.stringify({session_id:sid, turn_id:token, cwd:directory}),
+        stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true, timeout: 10000
+      });
+    } catch {}
+
+  };
+  return {
+    'chat.message': async (input, output) => {
+      try {
+        const sid=input.sessionID;
+        const token=output?.message?.id || input.messageID;
+        if (!sid || !token) return;
+        // Only top-level user submissions; exclude child agent sessions.
+        const session=await client.session.get({path:{id:sid}});
+        if (session?.data?.parentID || session?.data?.parentId || !session?.data) return;
+        if (active.get(sid)===token) return;
+        active.set(sid,token);
+        await send('start',sid,token);
+      } catch {}
+    },
+    event: async ({event}) => {
+      try {
+        const p=event.properties || {};
+        const sid=p.sessionID || p.sessionId;
+        const token=active.get(sid);
+        if (!token) return;
+        let kind;
+        if (event.type==='session.idle' || (event.type==='session.status' && p.status?.type==='idle')) kind='complete';
+        if (event.type==='session.error') kind='turn_failed';
+        if (event.type==='permission.asked') kind='permission_required';
+        if (event.type==='question.asked') kind='user_input_required';
+        if (!kind) return;
+        if (kind==='complete' || kind==='turn_failed') active.delete(sid);
+        await send(kind,sid,token);
+      } catch {}
+    }
+  };
+};

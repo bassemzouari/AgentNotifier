@@ -1,0 +1,38 @@
+{
+  "codex": {
+    "config": "~/.codex/hooks.json",
+    "events": [
+      "UserPromptSubmit",
+      "Stop",
+      "PermissionRequest",
+      "Interrupt"
+    ]
+  },
+  "claude": {
+    "config": "~/.claude/settings.json",
+    "events": [
+      "UserPromptSubmit",
+      "Stop",
+      "StopFailure",
+      "Notification"
+    ]
+  },
+  "copilot": {
+    "config": "~/.copilot/hooks/agent-notifications.json",
+    "events": [
+      "userPromptSubmitted",
+      "agentStop",
+      "sessionEnd"
+    ]
+  },
+  "antigravity": {
+    "config": "~/.gemini/config/hooks.json",
+    "events": [
+      "Stop"
+    ]
+  },
+  "opencode": {
+    "config": "~/.config/opencode/plugins/agent-notifications.js",
+    "template": "adapters/opencode.js.template"
+  }
+}
