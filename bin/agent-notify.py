@@ -125,12 +125,16 @@ class Handle:
             raise OSError(C.get_last_error(), "GetExitCodeProcess")
         return code.value
 
-def new_task(a, mode, queue_scope=None):
+def new_task(a, mode, queue_scope=None, scoped=False):
     tid = uuid.uuid4().hex
     with Handle(os.getpid()) as worker, connection() as db:
         db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (tid,a.agent,mode,str(Path(a.cwd).resolve()),utc(),None,"starting",
                     int(a.notify),a.events,None,None,os.getpid(),worker.creation,None))
+        if scoped:
+            if mode not in ("native","acpx"):
+                raise ValueError("Scoped ownership requires a one-shot launch")
+            db.execute("INSERT INTO scoped_observers VALUES(?,?)",(tid,a.agent))
         if queue_scope is not None:
             record,session=queue_scope
             db.execute("INSERT INTO queued_requests VALUES(?,?,NULL,?)",(tid,record,session))
@@ -141,7 +145,7 @@ def mark_running(tid,pid,creation):
         db.execute("UPDATE tasks SET pid=?,creation=?,state='running' WHERE id=?",
                    (pid,creation,tid))
 
-def event(tid,kind,code=None,final=True,key=None,disable_after=False):
+def event(tid,kind,code=None,final=True,key=None,disable_after=False,guard=None):
     key = key or kind
     # Transaction claims event before external side effect. No retries after ambiguous delivery.
     with connection() as db:
@@ -149,21 +153,21 @@ def event(tid,kind,code=None,final=True,key=None,disable_after=False):
         row = db.execute("SELECT * FROM tasks WHERE id=?",(tid,)).fetchone()
         if row is None:
             raise ValueError("Unknown task")
-        if row["ended"] is not None:
-            return
+        if row["ended"] is not None or (guard is not None and not guard(db,row)):
+            return False
         enabled = bool(row["enabled"]) and kind in row["filters"].split(",") and native.policy_enabled(db,row["agent"])
         delivery = "claimed" if enabled else "muted"
         inserted = db.execute("INSERT OR IGNORE INTO events VALUES(?,?,?,?)",
                               (tid,key,utc(),delivery)).rowcount
         if not inserted:
-            return
+            return False
         if final:
             db.execute("UPDATE tasks SET state=?,ended=?,exit_code=? WHERE id=?",
                        (kind,utc(),code,tid))
         if disable_after:
             db.execute("UPDATE tasks SET enabled=0 WHERE id=?",(tid,))
     if not enabled:
-        return
+        return True
     label = {"process_succeeded":"Process exited successfully",
              "process_failed":"Process failed",
              "execution_timeout":"ACPX response timed out",
@@ -193,6 +197,7 @@ def event(tid,kind,code=None,final=True,key=None,disable_after=False):
     with connection() as db:
         db.execute("UPDATE events SET delivery=? WHERE task_id=? AND kind=?",
                    (result,tid,key))
+    return True
 
 def exe(name):
     p = shutil.which(name)
@@ -354,6 +359,47 @@ def routine_diagnostic(a):
             return True
     return False
 
+def one_shot_owner(a):
+    if a.mode=="native":
+        return True  # Explicitly owned direct process, including interactive runs.
+    if a.mode!="acpx":
+        return False
+    # Only recognize a conservative subset of documented global options.
+    # Never mistake an option value for the explicit agent subcommand.
+    valued={"--cwd","--auth-policy","--timeout","--format","--ttl",
+            "--permission-policy","--mcp-config","--max-turns","--system-prompt"}
+    switches={"--deny-all","--no-fs","--no-terminal","--json-strict",
+              "--suppress-reads","--verbose"}
+    args=list(a.args)
+    if args[:1]==["--"]: args=args[1:]
+    i=0
+    while i<len(args):
+        arg=args[i]
+        if arg==a.agent:
+            return args[i+1:i+2]==["exec"]
+        if arg in switches:
+            i+=1
+        elif arg in valued:
+            if i+1>=len(args) or args[i+1].startswith("--"): return False
+            i+=2
+        elif "=" in arg and arg.split("=",1)[0] in valued:
+            i+=1
+        else:
+            return False
+    return False
+
+def observer_environment(owner=None, notify=True):
+    env=os.environ.copy()
+    env.pop("AGENT_NOTIFY_TASK_ID",None)
+    env.pop("AGENT_NOTIFY_OWNER_TASK",None)
+    env["AGENT_NOTIFY_WRAPPED"]="1"
+    if owner:
+        env["AGENT_NOTIFY_OWNER_TASK"]=owner
+    elif not notify:
+        # Preserve legacy persistent ACPX policy until exact attribution exists.
+        env["AGENT_NOTIFY_MUTE"]="1"
+    return env
+
 def run(a):
     a.notify=(a.agent!="fixture") if a.notify is None else a.notify
     if routine_diagnostic(a) or os.environ.get("AGENT_NOTIFY_MUTE")=="1":
@@ -370,15 +416,12 @@ def run(a):
         raise ValueError("Next-turn mode requires --turn-hooks; one-shot tasks already scope to one command")
     if a.turn_hooks and a.events==DEFAULT_EVENTS:
         a.events="turn_completed,turn_failed,permission_required,user_input_required,authentication_required,process_failed,infrastructure_failure,monitor_interrupted"
-    tid = new_task(a,a.mode)
+    scoped=one_shot_owner(a)
+    tid = new_task(a,a.mode,scoped=scoped)
     emit({"task_id":tid,"event":"registered"},sys.stderr)
     try:
         cmd = command(a,tid)
-        env=os.environ.copy()
-        env.pop("AGENT_NOTIFY_TASK_ID",None)
-        env["AGENT_NOTIFY_WRAPPED"]="1"
-        if not a.notify:
-            env["AGENT_NOTIFY_MUTE"]="1"
+        env=observer_environment(tid if scoped else None,a.notify)
         if a.turn_hooks:
             env["AGENT_NOTIFY_TASK_ID"]=tid
         p = subprocess.Popen(cmd,cwd=a.cwd,shell=False,
@@ -427,10 +470,7 @@ def acpx_queue_command(agent,cwd):
             "--format","json","--json-strict","--suppress-reads"]
 
 def queue_environment(notify):
-    env=os.environ.copy()
-    env.pop("AGENT_NOTIFY_TASK_ID",None)
-    env["AGENT_NOTIFY_WRAPPED"]="1"
-    if not notify: env["AGENT_NOTIFY_MUTE"]="1"
+    env=observer_environment(notify=notify)
     env["PYTHONDONTWRITEBYTECODE"]="1"
     return env
 
@@ -737,6 +777,40 @@ def queue_recover(a):
     return 0 if all(r["watcher_exit"]==0 and r["ended"] and r["state"] in terminal
                     and not r["delivery_pending_or_unknown"] for r in results) else 2
 
+def observer_recovery_decision(db,row):
+    if not db.execute("SELECT 1 FROM scoped_observers WHERE task_id=? AND agent=?",(row["id"],row["agent"])).fetchone():
+        return "not_scoped"
+    if not db.execute("""SELECT 1 FROM scoped_observer_events o
+        JOIN native_events n ON n.session=o.session AND n.turn=o.turn AND n.kind=o.kind
+        WHERE o.task_id=? AND n.delivery='suppressed-owner' LIMIT 1""",(row["id"],)).fetchone():
+        return "no_suppressed_evidence"
+    if row["ended"] is not None:
+        return "settled"
+    owner=queue_worker_state(row["worker_pid"],row["worker_creation"])
+    child=queue_worker_state(row["pid"],row["creation"])
+    if owner!="gone": return "owner_"+owner
+    if child!="gone": return "child_"+child
+    return "recoverable_interruption"
+
+def observer_recover(a):
+    if not re.fullmatch(r"[a-f0-9]{32}",a.id):
+        raise ValueError("Explicit task ID required")
+    with read_connection() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scoped_observer_events'").fetchone():
+            emit({"task_id":a.id,"decision":"no_scoped_evidence"}); return 0 if not a.apply else 2
+        row=db.execute("SELECT * FROM tasks WHERE id=?",(a.id,)).fetchone()
+        if row is None: raise ValueError("Unknown task")
+        decision=observer_recovery_decision(db,row)
+    if not a.apply:
+        emit({"mode":"preview","task_id":a.id,"decision":decision})
+        return 0
+    # Recheck identities under the transaction that claims the notification.
+    # Report monitoring interruption, never infer the child's exit result.
+    claimed=event(a.id,"monitor_interrupted",guard=lambda db,row:
+                  observer_recovery_decision(db,row)=="recoverable_interruption") if decision=="recoverable_interruption" else False
+    emit({"mode":"apply","task_id":a.id,"decision":decision,"claimed_interruption":bool(claimed)})
+    return 0 if claimed or decision=="settled" else 2
+
 def history_plan(a):
     """Report retention candidates; preserve all deduplication and recovery evidence."""
     if not 1<=a.days<=36500:
@@ -744,17 +818,21 @@ def history_plan(a):
     cutoff=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=a.days)).isoformat()
     result={"mode":"preview","cutoff":cutoff,"eligible_tasks":0,"eligible_events":0,
             "excluded_active_tasks":0,"excluded_unsettled_tasks":0,
-            "excluded_queue_tasks":0,"native_events_retained":0}
+            "excluded_queue_tasks":0,"excluded_scoped_tasks":0,"native_events_retained":0}
     if DB.exists():
         with read_connection() as db:
             # Queue records remain permanent correlation evidence until an
             # independently designed tombstone/archive protocol is available.
+            has_scopes=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scoped_observers'").fetchone()
+            scope_filter=" AND NOT EXISTS(SELECT 1 FROM scoped_observers o WHERE o.task_id=t.id)" if has_scopes else ""
+            if has_scopes:
+                result["excluded_scoped_tasks"]=db.execute("SELECT COUNT(*) FROM scoped_observers").fetchone()[0]
             row=db.execute("""SELECT COUNT(*) AS tasks,
                 COALESCE(SUM((SELECT COUNT(*) FROM events e WHERE e.task_id=t.id)),0) AS events
                 FROM tasks t WHERE t.ended IS NOT NULL AND t.ended < ?
                   AND t.mode!='acpx-queue'
                   AND EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id)
-                  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.delivery NOT IN ('history-confirmed','muted'))""",
+                  AND NOT EXISTS(SELECT 1 FROM events e WHERE e.task_id=t.id AND e.delivery NOT IN ('history-confirmed','muted'))"""+scope_filter,
                 (cutoff,)).fetchone()
             result.update(eligible_tasks=row["tasks"],eligible_events=row["events"])
             result["excluded_active_tasks"]=db.execute("SELECT COUNT(*) FROM tasks WHERE ended IS NULL").fetchone()[0]
@@ -920,6 +998,10 @@ def main():
     recovery.add_argument("--parallel",type=int,default=2)
     recovery.add_argument("--watch-timeout",type=int,default=300)
     recovery.set_defaults(fn=queue_recover)
+    owner=sub.add_parser("observer-recover",help="Inspect or settle a lost scoped observer; no prompt replay")
+    owner.add_argument("id")
+    owner.add_argument("--apply",action="store_true")
+    owner.set_defaults(fn=observer_recover)
     retention=sub.add_parser("history-plan",help="Read-only retention inventory; no deletion")
     retention.add_argument("--days",type=int,default=90)
     retention.set_defaults(fn=history_plan)

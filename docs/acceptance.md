@@ -62,3 +62,24 @@ and the owned ACPX session was closed. Preview tests confirmed that active and
 unverifiable owners are not taken over and that no database is created by a
 preview. History planning is read-only. Cross-source suppression, scheduled
 automatic recovery and retention deletion remain unaccepted.
+
+## Scoped observer ownership development acceptance
+
+An authenticated direct Claude run with a task-local hook recorded one
+Windows-history-confirmed wrapper completion and one suppressed-owner native
+completion. An expired owner identity no longer suppressed a synthetic later
+native turn. A separate authenticated persistent Claude ACPX probe exposed
+no agent-session ID and no observed native-session changes; its owned session
+closed successfully. This is not a universal cross-source deduplication claim.
+Previously inherited legacy flags, persistent request attribution, and other
+adapter-specific behavior remain limitations.
+
+Independent review identified a lost-owner terminal evidence gap and persistent
+mute regression. Durable ownership links and guarded interruption recovery
+address the former; existing persistent mute semantics are retained. No native
+completion replay or automatic recovery scheduling is claimed.
+
+Final local acceptance: 99 regression tests passed. A separate-process
+Windows fixture exited its observer before recording the wrapper result.
+Guarded recovery produced one history-confirmed interruption notification,
+retained the linked native event, and rejected duplicate claims.

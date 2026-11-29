@@ -1,5 +1,7 @@
 """Native agent event normalization and opt-out policy. No raw payload storage."""
 import argparse
+import ctypes as C
+from ctypes import wintypes as W
 from contextlib import contextmanager
 import datetime as dt
 import hashlib
@@ -39,6 +41,11 @@ def schema(db):
         session TEXT NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL,
         observed TEXT NOT NULL, delivery TEXT NOT NULL, duration REAL,
         PRIMARY KEY(session,turn,kind))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS scoped_observers(
+        task_id TEXT PRIMARY KEY, agent TEXT NOT NULL)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS scoped_observer_events(
+        session TEXT NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL,
+        task_id TEXT NOT NULL, PRIMARY KEY(session,turn,kind))""")
     db.execute("""CREATE TABLE IF NOT EXISTS native_turn_ids(
         session TEXT NOT NULL, identity TEXT NOT NULL, sequence INTEGER NOT NULL,
         PRIMARY KEY(session,identity))""")
@@ -124,9 +131,49 @@ def normalize(agent,event,x):
     if kind is None: return None
     return digest(agent+":"+sid),project,token,kind
 
+def live_worker(pid, creation):
+    """Positive process identity evidence only; unverifiable owners fail open."""
+    if type(pid) is not int or pid <= 0 or not isinstance(creation,str) or not creation:
+        return False
+    try:
+        k=C.WinDLL("kernel32",use_last_error=True)
+        k.OpenProcess.argtypes=[W.DWORD,W.BOOL,W.DWORD]; k.OpenProcess.restype=W.HANDLE
+        k.GetProcessTimes.argtypes=[W.HANDLE]+[C.POINTER(W.FILETIME)]*4
+        k.GetProcessTimes.restype=W.BOOL
+        k.WaitForSingleObject.argtypes=[W.HANDLE,W.DWORD]; k.WaitForSingleObject.restype=W.DWORD
+        k.CloseHandle.argtypes=[W.HANDLE]; k.CloseHandle.restype=W.BOOL
+        h=k.OpenProcess(0x101000,False,pid)
+        if not h: return False
+        try:
+            times=[W.FILETIME() for _ in range(4)]
+            if not k.GetProcessTimes(h,*(C.byref(t) for t in times)): return False
+            actual=str((times[0].dwHighDateTime<<32)|times[0].dwLowDateTime)
+            return actual==creation and k.WaitForSingleObject(h,0)==0x102
+        finally:
+            k.CloseHandle(h)
+    except (OSError,ValueError,AttributeError):
+        return False
+
+def scoped_observer_active(db,agent,owner):
+    if not isinstance(owner,str) or not re.fullmatch(r"[a-f0-9]{32}",owner):
+        return False
+    # Only one-shot launches explicitly registered by the wrapper qualify.
+    # A queue request or persistent session is never inferred from its cwd.
+    if not db.execute("SELECT 1 FROM scoped_observers WHERE task_id=? AND agent=?",(owner,agent)).fetchone():
+        return False
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone():
+        return False
+    row=db.execute("SELECT agent,mode,ended,worker_pid,worker_creation FROM tasks WHERE id=?",(owner,)).fetchone()
+    return bool(row and row["agent"]==agent and row["mode"] in ("native","acpx")
+                and row["ended"] is None and live_worker(row["worker_pid"],row["worker_creation"]))
+
 def handle(agent,event,x):
-    # Wrapped tasks have a single observer. Explicit muting is inherited by direct children.
-    if os.environ.get("AGENT_NOTIFY_WRAPPED")=="1" or os.environ.get("AGENT_NOTIFY_MUTE")=="1":
+    # Explicit user environment mute remains global. Legacy wrappers without
+    # a task identity retain their original behavior for upgrade compatibility.
+    if os.environ.get("AGENT_NOTIFY_MUTE")=="1":
+        return
+    owner=os.environ.get("AGENT_NOTIFY_OWNER_TASK")
+    if owner is None and os.environ.get("AGENT_NOTIFY_WRAPPED")=="1":
         return
     normalized=normalize(agent,event,x)
     if normalized is None: return
@@ -134,6 +181,8 @@ def handle(agent,event,x):
     stamp=now()
     with connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        owned=(owner is not None and os.environ.get("AGENT_NOTIFY_WRAPPED")=="1"
+               and scoped_observer_active(db,agent,owner))
         row=db.execute("SELECT * FROM native_sessions WHERE id=?",(sid,)).fetchone()
         stable=agent in STABLE_TURN_AGENTS
         if stable:
@@ -181,13 +230,18 @@ def handle(agent,event,x):
         # Use sequence as the common identity; a single terminal outcome closes it.
         turn=str(row["sequence"])
         terminal=kind in TERMINAL
-        enabled=policy_enabled(db,agent,sid) and not row["next_mute"]
+        enabled=not owned and policy_enabled(db,agent,sid) and not row["next_mute"]
+        # Retain lifecycle evidence while the wrapper owns delivery. If the
+        # owner disappears before a later hook, native observation can resume.
+        delivery="suppressed-owner" if owned else ("claimed" if enabled else "muted")
         duration=None
         if row["started"]:
             duration=round(max(0,(dt.datetime.fromisoformat(stamp)-dt.datetime.fromisoformat(row["started"])).total_seconds()),2)
         inserted=db.execute("INSERT OR IGNORE INTO native_events VALUES(?,?,?,?,?,?)",
-                    (sid,turn,kind,stamp,"claimed" if enabled else "muted",duration)).rowcount
+                    (sid,turn,kind,stamp,delivery,duration)).rowcount
         if not inserted: return
+        if owned:
+            db.execute("INSERT INTO scoped_observer_events VALUES(?,?,?,?)",(sid,turn,kind,owner))
         if terminal:
             db.execute("UPDATE native_sessions SET active=0,updated=?,next_mute=0 WHERE id=?",(stamp,sid))
         else:

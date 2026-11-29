@@ -256,6 +256,123 @@ class NativePolicyTests(unittest.TestCase):
         self.assertEqual(self.deliver.call_count,0)
         with m.native.connection() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM native_sessions").fetchone()[0],0)
+    def scoped_task(self, agent="claude", mode="native", scoped=True):
+        with patch.object(m,"DB",m.native.DB):
+            a=argparse.Namespace(agent=agent,cwd=self.tmp.name,notify=False,events=m.DEFAULT_EVENTS)
+            return m.new_task(a,mode,scoped=scoped)
+
+    def test_scoped_owner_expires_on_terminal_task(self):
+        tid=self.scoped_task()
+        x=self.payload()
+        with patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":tid}):
+            m.native.handle("claude","UserPromptSubmit",x)
+            m.native.handle("claude","Stop",x)
+            self.assertEqual(self.deliver.call_count,0)
+            with m.native.connection() as db:
+                self.assertEqual(db.execute("SELECT delivery FROM native_events").fetchone()[0],"suppressed-owner")
+            with patch.object(m,"DB",m.native.DB):
+                m.event(tid,"process_succeeded",0)
+            m.native.handle("claude","UserPromptSubmit",x)
+            m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,1)
+
+    def test_scoped_owner_lost_midturn_restores_native_delivery(self):
+        tid=self.scoped_task()
+        x=self.payload()
+        with patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":tid}):
+            m.native.handle("claude","UserPromptSubmit",x)
+            with m.native.connection() as db:
+                db.execute("UPDATE tasks SET worker_creation='different-process' WHERE id=?",(tid,))
+            m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,1)
+
+    def test_wrong_agent_or_unregistered_owner_never_suppresses(self):
+        for tid in (self.scoped_task(agent="copilot"),self.scoped_task(scoped=False),"a"*32,"invalid"):
+            x=self.payload(session=tid)
+            with patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":tid}):
+                m.native.handle("claude","UserPromptSubmit",x)
+                m.native.handle("claude","Stop",x)
+        self.assertEqual(self.deliver.call_count,4)
+
+    def test_explicit_global_environment_mute_is_preserved(self):
+        tid=self.scoped_task()
+        with patch.dict(os.environ,{"AGENT_NOTIFY_MUTE":"1","AGENT_NOTIFY_OWNER_TASK":tid,"AGENT_NOTIFY_WRAPPED":"1"}):
+            m.native.handle("claude","UserPromptSubmit",self.payload())
+            m.native.handle("claude","Stop",self.payload())
+        self.assertEqual(self.deliver.call_count,0)
+
+    def test_real_worker_creation_identity(self):
+        with m.Handle(os.getpid()) as h:
+            self.assertTrue(m.native.live_worker(os.getpid(),h.creation))
+            self.assertFalse(m.native.live_worker(os.getpid(),"wrong"))
+        self.assertFalse(m.native.live_worker(0,"wrong"))
+
+    def test_persistent_acpx_preserves_legacy_mute_without_scoped_identity(self):
+        tid=self.scoped_task()
+        with patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":tid,
+                                    "AGENT_NOTIFY_TASK_ID":tid,"AGENT_NOTIFY_MUTE":"0"}):
+            for env,muted in ((m.observer_environment(),False),(m.queue_environment(True),False),
+                              (m.queue_environment(False),True)):
+                self.assertEqual(env["AGENT_NOTIFY_WRAPPED"],"1")
+                self.assertEqual(env["AGENT_NOTIFY_MUTE"],"1" if muted else "0")
+                self.assertNotIn("AGENT_NOTIFY_OWNER_TASK",env)
+                self.assertNotIn("AGENT_NOTIFY_TASK_ID",env)
+            env=m.observer_environment(tid,False)
+            self.assertEqual(env["AGENT_NOTIFY_OWNER_TASK"],tid)
+            self.assertEqual(env["AGENT_NOTIFY_MUTE"],"0")
+
+    def test_lost_scoped_observer_recovery_is_guarded_and_idempotent(self):
+        tid=self.scoped_task()
+        x=self.payload()
+        with patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":tid}):
+            m.native.handle("claude","UserPromptSubmit",x)
+            m.native.handle("claude","Stop",x)
+        with patch.object(m,"DB",m.native.DB):
+            with m.connection() as db:
+                self.assertEqual(db.execute("SELECT task_id FROM scoped_observer_events").fetchone()[0],tid)
+                db.execute("UPDATE tasks SET pid=?,creation=? WHERE id=?",(12345,"old-child",tid))
+            result=[]
+            with patch.object(m,"emit",side_effect=result.append),patch.object(m,"queue_worker_state",return_value="unknown"):
+                self.assertEqual(m.observer_recover(argparse.Namespace(id=tid,apply=True)),2)
+            self.assertFalse(result[-1]["claimed_interruption"])
+            before=m.DB.read_bytes()
+            with patch.object(m,"emit",side_effect=result.append),patch.object(m,"queue_worker_state",return_value="gone"):
+                self.assertEqual(m.observer_recover(argparse.Namespace(id=tid,apply=False)),0)
+                self.assertEqual(m.DB.read_bytes(),before)
+                self.assertEqual(result[-1]["decision"],"recoverable_interruption")
+                self.assertEqual(m.observer_recover(argparse.Namespace(id=tid,apply=True)),0)
+                self.assertTrue(result[-1]["claimed_interruption"])
+                self.assertEqual(m.observer_recover(argparse.Namespace(id=tid,apply=True)),0)
+                self.assertFalse(result[-1]["claimed_interruption"])
+            with m.connection() as db:
+                row=db.execute("SELECT state,exit_code FROM tasks WHERE id=?",(tid,)).fetchone()
+                self.assertEqual(tuple(row),("monitor_interrupted",None))
+                self.assertEqual([tuple(r) for r in db.execute("SELECT kind,delivery FROM events")],
+                                 [("monitor_interrupted","muted")])
+
+    def test_observer_recovery_rechecks_identity_at_claim(self):
+        tid=self.scoped_task()
+        with patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":tid}):
+            m.native.handle("claude","UserPromptSubmit",self.payload())
+            m.native.handle("claude","Stop",self.payload())
+        with patch.object(m,"DB",m.native.DB),patch.object(m,"emit"):
+            with m.connection() as db:
+                db.execute("UPDATE tasks SET pid=?,creation=? WHERE id=?",(12345,"old-child",tid))
+            with patch.object(m,"queue_worker_state",side_effect=["gone","gone","live","gone"]):
+                self.assertEqual(m.observer_recover(argparse.Namespace(id=tid,apply=True)),2)
+            with m.connection() as db:
+                self.assertIsNone(db.execute("SELECT ended FROM tasks WHERE id=?",(tid,)).fetchone()[0])
+
+    def test_scope_classifies_only_explicit_acpx_exec(self):
+        def owner(mode,args):
+            return m.one_shot_owner(argparse.Namespace(mode=mode,agent="claude",args=args))
+        self.assertTrue(owner("native",["--print","fixture"]))
+        self.assertTrue(owner("acpx",["--auth-policy","fail","claude","exec","fixture"]))
+        self.assertTrue(owner("acpx",["--","--cwd=claude","claude","exec","claude"]))
+        for args in (["claude","prompt","fixture"],["claude","sessions","new"],["claude","fixture"],
+                     ["--cwd","claude","exec"],["--unknown","claude","exec"],["--cwd"]):
+            self.assertFalse(owner("acpx",args))
+
     def test_intervention_and_completion_distinct(self):
         x=self.payload()
         m.native.handle("claude","UserPromptSubmit",x)
