@@ -212,6 +212,39 @@ References:
 history are preserved. Never use these operations on a live installation
 unless that change has been explicitly authorized.
 
+### Retire and restore sender ownership
+
+Disable dedicated sender selection first. Stop new notification launches and
+verify all pinned processes and external references. For the same managed
+installation, use:
+
+    python scripts/configure_toast_identity.py --root $runtime retire-plan
+    python scripts/configure_toast_identity.py --root $runtime retire --expect-fingerprint SHA256 --receipt C:/Backups/sender-receipt.json --confirm-quiescent
+    python scripts/configure_toast_identity.py --root $runtime restore --expect-fingerprint SHA256 --receipt C:/Backups/sender-receipt.json --confirm-quiescent
+
+The plan checks the fixed per-user registration and exact expected values.
+Retirement writes a verified, create-only receipt outside the installation
+and replaces only the private AgentNotifierRoot ownership value with a
+retirement fingerprint. The sender identity, registry key, permissions,
+display name and Windows notification settings are not deleted or edited.
+No application history is modified. This avoids promising that deleting a
+Windows sender registration would preserve notification history.
+
+Restore requires the same installation path, active version, generation
+and Windows user, the original receipt and the exact retired inventory.
+It restores ownership but does not enable dedicated notifications. Enable
+separately if desired. Restore an archived installation to its original
+path before restoring its sender ownership. Keep receipts in a protected
+backup directory. The fingerprint is a consistency check, not authentication.
+
+A retained retired registration is reserved, not available for another
+installation to claim. Existing enable operations refuse it. The portable
+archive plan recognizes it as retired, but still requires manual review of
+the receipt and all external references. Custom, conflicting or partial
+registrations require manual handling. The installer lock does not prevent
+arbitrary external registry writers. No automatic registry-key deletion,
+preference reset, history deletion or ownership transfer is performed.
+
 ### Reversible archive and restore
 
 For a dedicated portable installation only, the archive workflow moves the

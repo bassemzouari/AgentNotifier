@@ -231,6 +231,7 @@ def _sender_inventory(root):
         values=identity.registry_values()
         if values is None:return "absent"
         if values==identity.expected_values(root):return "owned_registration"
+        if identity.retired_fingerprint(values):return "retired_registration"
         marker=values.get("AgentNotifierRoot")
         if marker and isinstance(marker[0],str) and _mentions_root(marker[0],root):
             return "possible_reference"
@@ -436,6 +437,9 @@ def archive_plan(root):
     if report["sender"]=="other_or_conflicting_registration" and not report["sender_config_present"]:
         blockers=[v for v in blockers if v!="sender_review_required"]
         manual_reviews.append("verify_other_or_conflicting_sender_is_unrelated")
+    if report["sender"]=="retired_registration" and not report["sender_config_present"]:
+        blockers=[v for v in blockers if v!="sender_review_required"]
+        manual_reviews.append("verify_retired_sender_receipt_and_external_references")
     if report["known_recovery_task"]=="absent_or_unverifiable":
         blockers=[v for v in blockers if v!="scheduler_review_required"]
         manual_reviews.append("verify_named_scheduler_task_absent_or_unrelated")
