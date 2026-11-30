@@ -62,3 +62,14 @@ remain subsequent work.
 
 References: [ReplaceFileW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew),
 [Windows file security](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights).
+
+### OpenCode scoped observation
+
+The rendered adapter forwards explicitly scoped wrapped events to the native
+handler, which verifies the registered live worker identity before suppressing
+notification delivery. Unscoped legacy persistent wrappers and explicit mute
+still suppress forwarding. A synthetic Node/client and Python recorder test
+exercises these four modes without touching installed hooks. Existing dedicated
+plugin files are not overwritten: use an authorized, reviewed rollback and
+reapply/migration when deploying the updated adapter. Actual OpenCode runtime
+acceptance and persistent cross-source correlation remain separate gates.
