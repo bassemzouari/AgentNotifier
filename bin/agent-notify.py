@@ -14,7 +14,6 @@ import json
 import os
 import re
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -201,11 +200,65 @@ def event(tid,kind,code=None,final=True,key=None,disable_after=False,guard=None)
                    (result,tid,key))
     return True
 
+def configured_windows_paths():
+    # Read the configured machine/user PATH, never modify either. A long-lived
+    # scheduler or remote shell may have inherited an older environment.
+    import winreg
+    for hive,key in ((winreg.HKEY_LOCAL_MACHINE,
+                      r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                     (winreg.HKEY_CURRENT_USER,"Environment")):
+        try:
+            with winreg.OpenKey(hive,key,0,winreg.KEY_QUERY_VALUE) as handle:
+                value,kind=winreg.QueryValueEx(handle,"Path")
+        except OSError:
+            continue
+        if isinstance(value,str) and kind in (winreg.REG_SZ,winreg.REG_EXPAND_SZ):
+            yield os.path.expandvars(value) if kind==winreg.REG_EXPAND_SZ else value
+
+
+def resolve_executable(name):
+    # Exact supported filenames only: no shell expansion, PATHEXT guessing,
+    # implicit current-directory search, relative entries or UNC probing.
+    if name not in ("acpx.cmd","codex.cmd","opencode.cmd","node.exe",
+                    "claude.exe","copilot.exe","agy.exe"):
+        raise ValueError("Unsupported executable name")
+    seen=set()
+    def search(value,source):
+        for item in value.split(os.pathsep):
+            directory=Path(item.strip().strip('"'))
+            if not directory.is_absolute() or not re.fullmatch(r"[A-Za-z]:",directory.drive):
+                continue
+            key=os.path.normcase(os.path.normpath(str(directory)))
+            if key in seen:
+                continue
+            seen.add(key)
+            candidate=directory/name
+            try:
+                if candidate.is_file():
+                    return str(candidate.resolve(strict=True)),source
+            except OSError:
+                continue
+        return None
+    found=search(os.environ.get("PATH",""),"process_path")
+    if found:
+        return found
+    for value in configured_windows_paths():
+        found=search(value,"configured_path")
+        if found:
+            return found
+    raise FileNotFoundError(name)
+
+
 def exe(name):
-    p = shutil.which(name)
-    if not p:
-        raise FileNotFoundError(name)
-    return str(Path(p).resolve())
+    return resolve_executable(name)[0]
+
+
+def executable_status(name):
+    try:
+        _,source=resolve_executable(name)
+        return source
+    except FileNotFoundError:
+        return "missing"
 
 def command(a,tid):
     args = a.args
@@ -1281,10 +1334,13 @@ def doctor(a):
     except (OSError,ValueError):
         identity="invalid"
         identity_valid=False
+    acpx=executable_status("acpx.cmd")
+    node=executable_status("node.exe")
     emit({"sqlite":integrity,"python":sys.version.split()[0],
           "toast_helper":(ROOT/"bin/agent-toast.exe").is_file(),
           "toast_identity":identity,"toast_identity_config_valid":identity_valid,
-          "acpx":bool(shutil.which("acpx.cmd")),"node":bool(shutil.which("node.exe")),
+          "acpx":acpx!="missing","node":node!="missing",
+          "executable_sources":{"acpx":acpx,"node":node},
           "state_path":str(DB)})
     return 0 if integrity=="ok" and (ROOT/"bin/agent-toast.exe").is_file() and identity_valid else 1
 
