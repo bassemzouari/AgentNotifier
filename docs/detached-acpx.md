@@ -229,5 +229,41 @@ the preview as well as the health record. The record is bounded to one row;
 it is not a historical log. Errors retain aggregate counts rather than raw
 exception text or agent content. Old releases ignore this additive table.
 The next cycle replaces the prior summary. No notification or task history
-is removed. Crash cleanup of orphaned passive watcher children remains
-separate work.
+is removed. Recovery-owned passive worker containment is described below; independently launched watchers remain outside that scope.
+
+
+## Recovery-owned Windows process containment
+
+Each selected queue recovery action now launches its queue-watch worker
+in a dedicated unnamed Windows Job Object. The job has KILL_ON_JOB_CLOSE,
+does not allow breakaway, and is assigned at process creation using
+STARTUPINFOEX / PROC_THREAD_ATTRIBUTE_JOB_LIST. The supervisor holds the
+non-inheritable job handle; the supervisor and existing persistent ACPX
+owners are not assigned to it. No post-launch PID scan, process-name kill,
+or fallback to an uncontained worker is performed. Worker descendants
+created normally inherit containment. Closing the job after normal exit,
+timeout or supervisor termination cleans up surviving job members.
+
+The recovery launch uses no inherited handles or visible console and keeps
+the existing observer environment, bounded timeout and result checks.
+Failed creation is treated as an unsettled recovery, never an agent failure.
+An interrupted notification claim remains ambiguous and is not replayed.
+A job-assignment incompatibility (e.g. an incompatible enclosing job) fails
+closed. No job policy is changed for the enclosing process.
+
+Scope: combined recovery-cycle and explicit queue-recover launches only.
+Independently launched queue-watch workers (including the original detached
+queue submission observer) retain their previous cleanup behavior. This
+is process lifetime containment, not a security sandbox or a guarantee for
+processes created by out-of-job brokers. Windows documentation describes
+creation-time assignment and last-handle closure; no claim is made about
+every possible kernel-level interruption during CreateProcessW itself.
+
+References:
+- https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
+- https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
+
+The real-process regression fixture verifies normal exit with a surviving
+grandchild, deadline expiry, abrupt termination of the supervisor, and an
+unrelated sibling remaining alive. All fixtures are synthetic; no prompt
+or authenticated agent session is submitted.

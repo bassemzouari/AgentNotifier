@@ -4,6 +4,7 @@
 
 - Rotate bounded queue recovery by durable selection order and expose per-task recovery diagnostics without replaying prompts or uncertain deliveries.
 - Apply scheduled passive-observation backoff and maintain a bounded latest-cycle health record, with process-identity overlap protection.
+- Contain each recovery-owned passive worker subtree in a creation-time Windows Job Object; fail closed on launch incompatibility.
 
 ## 0.7.0-rc.1 (2026-11-29)
 
