@@ -62,3 +62,21 @@ remain subsequent work.
 
 References: [ReplaceFileW](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew),
 [Windows file security](https://learn.microsoft.com/en-us/windows/win32/fileio/file-security-and-access-rights).
+
+### OpenCode scoped observation
+
+The rendered adapter forwards explicitly scoped wrapped events to the native
+handler, which verifies the registered live worker identity before suppressing
+notification delivery. Unscoped legacy persistent wrappers and explicit mute
+still suppress forwarding. A synthetic Node/client and Python recorder test
+exercises these four modes without touching installed hooks. Existing dedicated
+plugin files are not overwritten: use an authorized, reviewed rollback and
+reapply/migration when deploying the updated adapter. OpenCode 1.19.6 passed an isolated actual CLI/plugin lifecycle test with a
+loopback deterministic model provider. The forwarded start and completion
+payloads had identical native session and turn IDs. The recorder substitutes
+for the production handler; actual delivery and ACPX cross-source correlation
+remain separate gates. To reproduce, set AGENT_NOTIFIER_OPENCODE_FIXTURE_EXE
+to a trusted installed OpenCode executable and run the opt-in test
+`python -m unittest discover -s tests -p test_opencode_live_fixture.py -v`.
+Fresh-profile SDK installation can require package-network access; this is
+not an offline or security-sandbox guarantee.
