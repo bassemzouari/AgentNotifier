@@ -177,3 +177,12 @@ provider subprocess with native RegGetKeySecurity using READ_CONTROL and
 owner/group/DACL information; compare the self-relative descriptor bytes.
 The exact provider error was not retained by the initial test. New CI
 must establish the actual acceptance result; no production test is implied.
+
+PR #29 corrected head 0757f68 passed all six compatibility checks, with
+actual registry retirement/restoration and unchanged native owner/group/DACL
+on three hosted OS/Python combinations. Integrated in 01c284c.
+PR #30 extends the same hosted fixture to include receipt-gated filesystem
+archive and restore of a managed installation with a real muted SQLite task,
+checking every file byte before/after, the receipt, and registry state/ACL.
+Hook and scheduler inventory are mocked in this combined fixture; no claim
+of a full live multi-integration teardown or Windows toast history acceptance.

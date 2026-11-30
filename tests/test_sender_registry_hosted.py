@@ -3,6 +3,8 @@ import ctypes as C
 from ctypes import wintypes as W
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,7 @@ import winreg
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import configure_toast_identity as sender
+import portable_install as portable
 import runtime_manager as manager
 import runtime_store as store
 
@@ -63,8 +66,19 @@ class HostedSenderRegistryTests(unittest.TestCase):
             manager.initialize(root)
             manager.stage(root, "0.0.1-dev.1")
             manager.activate(root, "0.0.1-dev.1", 0)
-            history = root / "notification-state" / "fixture-history.bin"
-            history.write_bytes(b"synthetic history")
+            legal = root / "legal" / "0.0.1-dev.1"
+            legal.mkdir(parents=True)
+            for name in portable.LEGAL_FILES:
+                shutil.copyfile(ROOT / name, legal / name)
+            launch = subprocess.run(
+                [sys.executable, "-B", str(root / "bin/agent-notify.py"), "run",
+                 "--agent", "fixture", "--cwd", str(base), "--mute", "--headless",
+                 "--", "-c", "pass"],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(launch.returncode, 0, launch.stderr)
+            history = root / "notification-state" / "tasks.sqlite3"
+            history_before = history.read_bytes()
             with patch.object(sender, "IDENTITY", identity):
                 self.assertIsNone(sender.registry_values())
                 try:
@@ -97,12 +111,40 @@ class HostedSenderRegistryTests(unittest.TestCase):
                     self.assertEqual(store.read_json(receipt)["fingerprint"], digest)
                     self.assertFalse(sender.config_path(root).exists())
 
+                    # Test the combined registry/filesystem lifecycle. Hook and
+                    # scheduler inventories are isolated: their separate acceptance
+                    # tests do not authorize changes in this sender fixture.
+                    before = {str(f.relative_to(root)): f.read_bytes()
+                              for f in root.rglob("*") if f.is_file()}
+                    with patch.object(portable, "_hook_inventory", return_value={"fixture": "absent"}), \
+                         patch.object(portable, "_scheduler_inventory", return_value="no_literal_reference"):
+                        with self.assertRaises(store.StoreError):
+                            portable.archive_plan(root)
+                        archive_plan = portable.archive_plan(root, receipt)
+                        self.assertEqual(archive_plan["sender_fingerprint"], digest)
+                        archived = portable.archive_installation(
+                            root, archive_plan["generation"], archive_plan["fingerprint"],
+                            True, receipt,
+                        )
+                        archive = Path(archived["archive"])
+                        self.assertFalse(root.exists())
+                        self.assertEqual({str(f.relative_to(archive)): f.read_bytes()
+                                          for f in archive.rglob("*") if f.is_file()}, before)
+                        self.assertEqual(sender.registry_values(), sender.retired_values(digest))
+                        self.assertEqual(acl(), before_acl)
+                        portable.restore_installation(
+                            root, archive_plan["generation"], archive_plan["fingerprint"], True,
+                        )
+                        self.assertFalse(archive.exists())
+                        self.assertEqual({str(f.relative_to(root)): f.read_bytes()
+                                          for f in root.rglob("*") if f.is_file()}, before)
                     result = sender.change_retirement(root, "restore", digest, receipt, True)
                     self.assertEqual(result["mode"], "restored")
                     self.assertEqual(sender.registry_values(), owned)
                     self.assertEqual(acl(), before_acl)
                     self.assertFalse(sender.config_path(root).exists())
-                    self.assertEqual(history.read_bytes(), b"synthetic history")
+                    self.assertEqual(history.read_bytes(), history_before)
+                    self.assertEqual(store.read_json(receipt)["fingerprint"], digest)
                     self.assertEqual(store.pointer(root)["generation"], 1)
                 finally:
                     # Only the unique test-owned leaf; never the production sender.
