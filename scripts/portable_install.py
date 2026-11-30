@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -355,15 +356,163 @@ def decommission_plan(root, home=None):
                             "verify_quiescent_state_and_backup","separate_authorization_for_archival"]}
 
 
+ARCHIVE_SUFFIX = ".agent-notifier-archived"
+
+
+def _archive_paths(root):
+    if os.name!="nt":
+        raise store.StoreError("Archive and restore require Windows no-overwrite rename semantics")
+    root=store.safe(root)
+    home=store.safe(Path.home())
+    shared=home/".agents"
+    if (".." in root.parts or root==home or root in home.parents
+            or root==shared or shared in root.parents
+            or not root.name or root.name.casefold().endswith(ARCHIVE_SUFFIX)):
+        raise store.StoreError("Require a dedicated original portable root")
+    if not root.parent.is_dir():
+        raise store.StoreError("Installation parent must exist")
+    return root,store.safe(root.with_name(root.name+ARCHIVE_SUFFIX))
+
+
+def _archive_fingerprint(root):
+    """Strict portable layout, checked contents, bounded deterministic digest."""
+    root=store.verify_root(root)
+    pointer=store.pointer(root)
+    if pointer["current"] is None:
+        raise store.StoreError("Require an activated portable installation")
+    dirs={"bin","releases","notification-state","legal"}
+    files={store.MARKER,"current.json","install.lock"}
+    files.update("bin/"+name for name in store.BOOTSTRAP)
+    # Only known state is eligible. Backups, custom files, WAL sidecars and
+    # migrated roots need manual review rather than automatic movement.
+    state=store.safe(root/"notification-state")
+    if store.safe(state/"tasks.sqlite3").exists():
+        files.add("notification-state/tasks.sqlite3")
+    releases=store.safe(root/"releases")
+    versions=set()
+    for entry in releases.iterdir():
+        name=store.version_name(entry.name)
+        store.verify_release(root,name)
+        versions.add(name)
+        dirs.update({"releases/"+name,"releases/"+name+"/bin","legal/"+name})
+        files.add("releases/"+name+"/manifest.json")
+        files.update("releases/"+name+"/bin/"+n for n in store.FILES)
+        files.update("legal/"+name+"/"+n for n in LEGAL_FILES)
+    if pointer["current"] not in versions or (pointer["previous"] is not None and pointer["previous"] not in versions):
+        raise store.StoreError("Activation pointer references absent release")
+    # Explicit inventory, no recursive traversal into unknown or reparse entries.
+    digest=hashlib.sha256()
+    for folder in sorted({"",*dirs}):
+        directory=store.safe(root/folder)
+        if not directory.is_dir():
+            raise store.StoreError("Missing portable directory")
+        prefix=folder+"/" if folder else ""
+        expected={n[len(prefix):] for n in files|dirs
+                  if n.startswith(prefix) and "/" not in n[len(prefix):]}
+        if {entry.name for entry in directory.iterdir()}!=expected:
+            raise store.StoreError("Unexpected or missing archive inventory entries")
+        digest.update(("D:"+folder+chr(0)).encode("utf-8"))
+    for name in sorted(files):
+        path=store.safe(root/name)
+        if not path.is_file():
+            raise store.StoreError("Nonregular archive inventory entry")
+        # Refuse hardlinked files: a separate external owner may exist.
+        if path.stat().st_nlink!=1:
+            raise store.StoreError("Hardlinked archive inventory entry")
+        digest.update(("F:"+name+chr(0)+store.hash_file(path)+chr(0)).encode("utf-8"))
+    return digest.hexdigest()
+
+
+def archive_plan(root):
+    root,archive=_archive_paths(root)
+    if archive.exists():
+        raise store.StoreError("Archive destination already exists")
+    report=decommission_plan(root)
+    blockers=list(report["findings"])
+    manual_reviews=["verify_all_pinned_processes_and_external_references",
+                    "stop_new_launches_and_verify_backup"]
+    # A potentially unrelated sender or inaccessible/absent named task is not
+    # proof of detachment. Keep explicit operator review as a separate gate.
+    if report["sender"]=="other_or_conflicting_registration" and not report["sender_config_present"]:
+        blockers=[v for v in blockers if v!="sender_review_required"]
+        manual_reviews.append("verify_other_or_conflicting_sender_is_unrelated")
+    if report["known_recovery_task"]=="absent_or_unverifiable":
+        blockers=[v for v in blockers if v!="scheduler_review_required"]
+        manual_reviews.append("verify_named_scheduler_task_absent_or_unrelated")
+    if blockers:
+        raise store.StoreError("Archive blocked: "+", ".join(blockers))
+    fingerprint=_archive_fingerprint(root)
+    if store.pointer(root)["generation"]!=report["runtime"]["generation"]:
+        raise store.StoreError("Generation changed during archive inspection")
+    return {"mode":"archive_plan","root":str(root),"archive":str(archive),
+            "generation":report["runtime"]["generation"],"fingerprint":fingerprint,
+            "manual_review_required":True,"manual_reviews":manual_reviews,
+            "sender":report["sender"],"known_recovery_task":report["known_recovery_task"],
+            "changed":False}
+
+
+def _require_archive_confirmation(generation,fingerprint,confirmed):
+    if (type(generation) is not int or generation<1
+            or not isinstance(fingerprint,str) or not store.HASH.fullmatch(fingerprint)
+            or not confirmed):
+        raise store.StoreError("Require reviewed generation, fingerprint and explicit confirmation")
+
+
+def archive_installation(root,generation,fingerprint,confirmed=False):
+    """Rename a fully reviewed, quiescent portable root; never delete."""
+    _require_archive_confirmation(generation,fingerprint,confirmed)
+    root,archive=_archive_paths(root)
+    plan=archive_plan(root)
+    if plan["generation"]!=generation or plan["fingerprint"]!=fingerprint:
+        raise store.StoreError("Archive plan changed; inspect again")
+    # Existing launchers do not honor a global quiescence lock. The operator
+    # must stop new launches and verify all pinned processes and references.
+    # On Windows rename fails rather than overwriting any existing target.
+    # Never copy/delete, retry a failed rename, or hold install.lock open.
+    os.rename(root,archive)
+    return {"mode":"archived","root":str(root),"archive":str(archive),
+            "generation":generation,"fingerprint":fingerprint,"history_retained":True}
+
+
+def restore_installation(root,generation,fingerprint,confirmed=False):
+    """Restore the exact archived tree to its original absent sibling path."""
+    _require_archive_confirmation(generation,fingerprint,confirmed)
+    root,archive=_archive_paths(root)
+    if root.exists():
+        raise store.StoreError("Original installation path already exists")
+    if not archive.is_dir():
+        raise store.StoreError("Archived installation not found")
+    # No external configuration is enabled or restored here.
+    if store.pointer(store.verify_root(archive))["generation"]!=generation:
+        raise store.StoreError("Archived generation changed")
+    if _archive_fingerprint(archive)!=fingerprint:
+        raise store.StoreError("Archived contents changed; inspect manually")
+    os.rename(archive,root)
+    return {"mode":"restored","root":str(root),"generation":generation,
+            "fingerprint":fingerprint,"history_retained":True}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--home", type=Path, default=Path.home(), help="Target home for decommission-plan")
-    parser.add_argument("operation", choices=("plan", "install", "stage", "decommission-plan"))
+    parser.add_argument("--expect-generation",type=int)
+    parser.add_argument("--expect-fingerprint")
+    parser.add_argument("--confirm-quiescent",action="store_true",
+                        help="Confirm external reference/process review, stopped launches and backup")
+    parser.add_argument("operation", choices=("plan", "install", "stage", "decommission-plan",
+                                             "archive-plan","archive","restore"))
     a = parser.parse_args()
     try:
-        result = (decommission_plan(a.root,a.home) if a.operation=="decommission-plan" else
-                  {"plan": plan, "install": install, "stage": stage}[a.operation](a.root))
+        if a.operation=="decommission-plan":
+            result=decommission_plan(a.root,a.home)
+        elif a.operation=="archive-plan":
+            result=archive_plan(a.root)
+        elif a.operation in ("archive","restore"):
+            operation=archive_installation if a.operation=="archive" else restore_installation
+            result=operation(a.root,a.expect_generation,a.expect_fingerprint,a.confirm_quiescent)
+        else:
+            result={"plan":plan,"install":install,"stage":stage}[a.operation](a.root)
         print(json.dumps(result))
         return 0
     except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as exc:

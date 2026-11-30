@@ -1,5 +1,6 @@
 """Portable installer tests; no production files or external configuration."""
 import json
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -250,6 +251,136 @@ class DecommissionTests(unittest.TestCase):
             self.assertEqual(p._scheduler_inventory(self.root),"unverifiable")
         with patch.object(p.subprocess,"run",return_value=subprocess.CompletedProcess([],1,b"",b"denied")):
             self.assertEqual(p._scheduler_inventory(self.root),"absent_or_unverifiable")
+
+
+class ArchiveTests(unittest.TestCase):
+    setUp=PortableTests.setUp
+    seal=PortableTests.seal
+    install=PortableTests.install
+
+    def setUp(self):
+        PortableTests.setUp(self)
+        self.addCleanup(self.tmp.cleanup)
+        for name,value in (("_hook_inventory",{"claude":"absent"}),
+                           ("_sender_inventory","absent"),
+                           ("_scheduler_inventory","no_literal_reference")):
+            patcher=patch.object(p,name,return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.install()
+
+    def snapshot(self,root):
+        return {str(f.relative_to(root)):f.read_bytes()
+                for f in root.rglob("*") if f.is_file()}
+
+    def move(self,plan):
+        return p.archive_installation(self.root,plan["generation"],plan["fingerprint"],True)
+
+    def test_archive_and_restore_preserve_exact_bytes(self):
+        # Initialize actual state and a muted synthetic completed task.
+        launcher=self.root/"bin/agent-notify.py"
+        r=subprocess.run([sys.executable,"-B",str(launcher),"run","--agent","fixture",
+                          "--cwd",str(self.base),"--mute","--headless","--","-c","pass"],
+                         capture_output=True,text=True,timeout=30)
+        self.assertEqual(r.returncode,0,r.stderr)
+        before=self.snapshot(self.root)
+        plan=p.archive_plan(self.root)
+        self.assertFalse(plan["changed"])
+        self.assertEqual(self.snapshot(self.root),before)
+        result=self.move(plan)
+        archive=Path(result["archive"])
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.snapshot(archive),before)
+        self.assertTrue(result["history_retained"])
+        result=p.restore_installation(self.root,plan["generation"],plan["fingerprint"],True)
+        self.assertEqual(result["mode"],"restored")
+        self.assertFalse(archive.exists())
+        self.assertEqual(self.snapshot(self.root),before)
+        self.assertEqual(s.pointer(self.root)["generation"],plan["generation"])
+
+    def test_confirmation_and_stale_generation_refused(self):
+        plan=p.archive_plan(self.root)
+        for generation,fingerprint,confirmed in (
+                (1,plan["fingerprint"],False),
+                (2,plan["fingerprint"],True),
+                (1,"0"*64,True)):
+            with self.subTest(generation=generation,confirmed=confirmed),self.assertRaises(s.StoreError):
+                p.archive_installation(self.root,generation,fingerprint,confirmed)
+        self.assertTrue(self.root.is_dir())
+
+    def test_changed_file_after_plan_refused(self):
+        plan=p.archive_plan(self.root)
+        (self.root/"legal/0.6.0-dev.1/NOTICE").write_text("changed")
+        with self.assertRaises(s.StoreError):self.move(plan)
+        self.assertTrue(self.root.is_dir())
+
+    def test_nested_foreign_file_refused(self):
+        (self.root/"notification-state/foreign.txt").write_text("keep")
+        with self.assertRaises(s.StoreError):p.archive_plan(self.root)
+
+    def test_known_reference_or_unsettled_state_refused(self):
+        with patch.object(p,"_hook_inventory",return_value={"claude":"possible_reference"}):
+            with self.assertRaises(s.StoreError):p.archive_plan(self.root)
+        with patch.object(p,"_sender_inventory",return_value="owned_registration"):
+            with self.assertRaises(s.StoreError):p.archive_plan(self.root)
+        with patch.object(p,"_scheduler_inventory",return_value="possible_reference"):
+            with self.assertRaises(s.StoreError):p.archive_plan(self.root)
+        with patch.object(p,"_state_inventory",return_value={"status":"read_only_snapshot","open_tasks":1}):
+            with self.assertRaises(s.StoreError):p.archive_plan(self.root)
+
+    def test_never_overwrite_archive_or_restoration_destination(self):
+        plan=p.archive_plan(self.root)
+        archive=Path(plan["archive"]);archive.mkdir()
+        with self.assertRaises(s.StoreError):self.move(plan)
+        archive.rmdir()
+        self.move(plan)
+        self.root.mkdir()
+        (self.root/"foreign.txt").write_text("keep")
+        with self.assertRaises(s.StoreError):
+            p.restore_installation(self.root,plan["generation"],plan["fingerprint"],True)
+        self.assertEqual((self.root/"foreign.txt").read_text(),"keep")
+        self.assertTrue(archive.is_dir())
+
+    def test_modified_archive_refused(self):
+        plan=p.archive_plan(self.root)
+        self.move(plan)
+        archive=Path(plan["archive"])
+        (archive/"legal/0.6.0-dev.1/NOTICE").write_text("changed")
+        with self.assertRaises(s.StoreError):
+            p.restore_installation(self.root,plan["generation"],plan["fingerprint"],True)
+        self.assertFalse(self.root.exists())
+
+    def test_failed_rename_leaves_source_intact(self):
+        plan=p.archive_plan(self.root);before=self.snapshot(self.root)
+        with patch.object(p.os,"rename",side_effect=PermissionError("busy")) as rename:
+            with self.assertRaises(PermissionError):self.move(plan)
+            rename.assert_called_once()
+        self.assertEqual(self.snapshot(self.root),before)
+        self.assertFalse(Path(plan["archive"]).exists())
+
+    def test_hardlink_refused_without_touching_external_file(self):
+        notice=self.root/"legal/0.6.0-dev.1/NOTICE"
+        external=self.base/"external-notice"
+        os.link(notice,external)
+        original=external.read_bytes()
+        with self.assertRaises(s.StoreError):p.archive_plan(self.root)
+        self.assertEqual(external.read_bytes(),original)
+
+    def test_ambiguous_external_evidence_requires_explicit_review(self):
+        with patch.object(p,"_sender_inventory",return_value="other_or_conflicting_registration"), \
+             patch.object(p,"_scheduler_inventory",return_value="absent_or_unverifiable"):
+            report=p.archive_plan(self.root)
+            self.assertIn("verify_other_or_conflicting_sender_is_unrelated",report["manual_reviews"])
+            self.assertIn("verify_named_scheduler_task_absent_or_unrelated",report["manual_reviews"])
+            self.assertFalse(report["changed"])
+        with patch.object(p,"_scheduler_inventory",return_value="unverifiable"):
+            with self.assertRaises(s.StoreError):p.archive_plan(self.root)
+
+    def test_shared_root_refused_for_both_directions(self):
+        for root in (Path.home(),Path.home()/".agents",Path.home()/".agents"/"child"):
+            with self.subTest(root=root):
+                with self.assertRaises(s.StoreError):p.archive_plan(root)
+                with self.assertRaises(s.StoreError):p.restore_installation(root,1,"0"*64,True)
 
 
 if __name__ == "__main__":
