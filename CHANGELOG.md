@@ -2,6 +2,8 @@
 
 ## Unreleased - portable archival
 
+- Add fingerprint-guarded pause/resume of the fixed owned recovery task without deleting its registration or stopping instances.
+
 - Add transaction-backed selective detachment of shared JSON native hooks with reviewed checksums and reversible backups.
 
 - Add explicit, content- and generation-checked reversible archival and restore of quiescent dedicated portable roots.
