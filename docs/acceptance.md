@@ -126,3 +126,31 @@ release. Outstanding: live Codex acceptance, native persistent-session
 correlation, actual notification-button interaction and banners, actual
 logon/reboot triggers, broader Windows compatibility, destructive uninstall,
 code signing and public licensing review. Keep the repository private.
+
+
+## Private v0.7.0-rc.2 candidate scope
+
+The integrated development baseline at 39fa36d includes 169 passing local
+regression tests and six successful PR #23 compatibility jobs. PRs #18-22
+added durable fair recovery selection, backoff, latest-cycle diagnostics,
+creation-time Windows job containment, executable discovery fallback and
+nested/independent detached passive observer containment. PR #23 adds a
+read-only portable decommissioning inventory.
+
+Production Windows 11 acceptance of the notification payload was completed
+at source commit 8510349: 162 local tests, three post-merge CI jobs, isolated
+direct and nested passive ACPX observations, and generation-guarded activation,
+rollback and reactivation. Existing task and native-session history was
+preserved; a fresh scheduled empty cycle exited successfully. The later
+installer-only change does not require production reactivation.
+
+Disposable portable inventory acceptance verified byte-preserving inspection,
+shared-root refusal, aggregate state, and the actual Windows sender and
+scheduler queries. It does not authorize removal or prove quiescence.
+
+Outstanding: exact persistent native-to-ACPX turn correlation, authenticated
+Codex testing, nonempty scheduled production containment, actual visual
+banner/action interaction, reboot/logon acceptance, complete uninstallation,
+signing and final public-readiness review. No public release is authorized.
+The candidate must still pass its own exact-commit CI, archive integrity and
+extracted-archive acceptance before private distribution.

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased - recovery fairness
+## 0.7.0-rc.2 (2026-11-30)
+
+Private release candidate. Not a public or stable release.
 
 - Rotate bounded queue recovery by durable selection order and expose per-task recovery diagnostics without replaying prompts or uncertain deliveries.
 - Apply scheduled passive-observation backoff and maintain a bounded latest-cycle health record, with process-identity overlap protection.
