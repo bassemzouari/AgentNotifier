@@ -337,3 +337,27 @@ recent request. The next cross-source change requires an adapter-specific
 verified request-to-turn identity contract; until then retain current
 legacy persistent-owner behavior and avoid suppressing legitimate events.
 Codex authentication and hook trust testing remains deferred.
+
+### OpenCode 1.19.6 correlation boundary
+
+Source inspection at OpenCode v1.19.6 commit
+f4e363c8295fa90a03dddc451882fffe8fbce357, packages/opencode/src/acp/service.ts,
+shows that ordinary ACP prompts call sdk.session.prompt with the backing
+session ID, model, parts, mode and directory, not params.messageId. The
+response may echo params.messageId as userMessageId, which alone does not
+establish that value as the native user message ID. The ACPX 0.23.0 installed
+queue-owner runtime (SHA-256
+4c67100029236f7ebcb5ea4fa1a3e5919afca4536b3ef3628ceddb25531e7983)
+submits sessionId and prompt, without messageId. Its conversation reducer
+assigns a separate local message identity. Neither equality by session alone
+nor equality of an echoed client ID proves a native turn match.
+
+The isolated OpenCode CLI test in PR #32 establishes real native start/complete
+identity consistency only. It is not an ACPX persistent-session test. Keep
+legacy persistent suppression unchanged until a supported adapter contract
+binds record, request, native session and native turn. Any proposed extension
+must reject missing, foreign, ambiguous and replayed identities; exercise two
+or more requests in one session, competing native events, interruption and
+recovery; preserve existing notification and mute semantics; and retain only
+necessary correlation metadata. Do not patch installed upstream packages or
+infer identities from message content, time, cwd or ordering.
