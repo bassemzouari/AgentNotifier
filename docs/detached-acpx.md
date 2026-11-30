@@ -396,3 +396,18 @@ its native assistant record's parentID via a supported, appropriately scoped
 native interface. This is not yet an attribution contract: access to the
 correct native instance, message role, parent session, exclusivity and replay
 behavior must all be verified. Until then no cross-source suppression changes.
+
+### Positive parent-identity acceptance
+
+The same isolated persistent fixture also passed exact parent resolution for
+both requests (65.595 seconds, OpenCode 1.19.6 / ACPX 0.23.0). Request-scoped
+`agent_message_chunk` identities were resolved against the fixture-only native
+CLI export. Assistant and parent roles, native session IDs, distinct parent
+IDs and independently recorded start/complete hook identities all matched.
+The watcher stream was explicitly closed; no ResourceWarning was reported.
+This establishes the sequential isolated mapping, not exclusive ownership
+under external concurrency, replay or recovery. The export reads synthetic
+transcripts in memory and is not an approved production monitoring mechanism.
+Production requires a supported scoped message lookup, validation of the
+native instance and a durable request-ownership contract. No suppression
+behavior changes are included.

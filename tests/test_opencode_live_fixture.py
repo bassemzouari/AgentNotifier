@@ -191,6 +191,7 @@ class LiveOpenCodeFixture(unittest.TestCase):
             reader.start()
             results = {}
             ids = {request:set() for request in requests}
+            assistants = {request:set() for request in requests}
             deadline = time.monotonic()+150
             try:
                 while len(results)<2:
@@ -214,6 +215,8 @@ class LiveOpenCodeFixture(unittest.TestCase):
                         update=params.get("update",{})
                         if message.get("method")=="session/update" and update.get("sessionUpdate")=="user_message_chunk":
                             ids[req].add((params.get("sessionId"),update.get("messageId")))
+                        if message.get("method")=="session/update" and update.get("sessionUpdate")=="agent_message_chunk":
+                            assistants[req].add((params.get("sessionId"),update.get("messageId")))
                     elif event["type"]=="turn_result":
                         results[req]=event["result"]["status"]
             finally:
@@ -240,6 +243,32 @@ class LiveOpenCodeFixture(unittest.TestCase):
             self.assertEqual(ids,{request:set() for request in requests},
                              "Native user identity evidence changed; review correlation contract")
             print("Two persistent requests completed; native user IDs absent from live ACP watch")
+            # Supported CLI export is used only for the synthetic test session.
+            # Do not persist transcripts or use export for ordinary production monitoring.
+            sid = starts[0][0]
+            exported = subprocess.run([EXE,"export",sid],capture_output=True,
+                                      timeout=30, **options)
+            self.assertEqual(exported.returncode,0,"Fixture export failed")
+            native = json.loads(exported.stdout)
+            self.assertEqual(native["info"]["id"],sid)
+            messages = {item["info"]["id"]:item["info"] for item in native["messages"]}
+            parents = {}
+            for request in requests:
+                self.assertTrue(assistants[request],"No assistant IDs in watch")
+                resolved = set()
+                for session_id, message_id in assistants[request]:
+                    self.assertEqual(session_id,sid)
+                    info = messages[message_id]
+                    self.assertEqual(info["role"],"assistant")
+                    self.assertEqual(info["sessionID"],sid)
+                    parent = messages[info["parentID"]]
+                    self.assertEqual(parent["role"],"user")
+                    self.assertEqual(parent["sessionID"],sid)
+                    resolved.add((sid,parent["id"]))
+                self.assertEqual(len(resolved),1)
+                parents[request] = resolved
+            self.assertEqual(parents,{r:{identity} for r,identity in zip(requests,starts)})
+            print("Two request-scoped assistant IDs resolve to exact native hook parent identities")
         finally:
             if created:
                 invoke("sessions","close",name)
