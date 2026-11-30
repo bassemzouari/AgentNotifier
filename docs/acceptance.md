@@ -186,3 +186,19 @@ archive and restore of a managed installation with a real muted SQLite task,
 checking every file byte before/after, the receipt, and registry state/ACL.
 Hook and scheduler inventory are mocked in this combined fixture; no claim
 of a full live multi-integration teardown or Windows toast history acceptance.
+
+## Private v0.7.0-rc.3 preparation
+
+The integrated baseline ede3638 includes PRs #24-35, with guarded reversible
+external integration lifecycle operations, scoped native OpenCode observation,
+and reproducible persistent correlation acceptance. The competing fixture
+was revalidated in 62.643 seconds: one ACPX request interval contained both
+native parents. Arbitrary persistent-session cross-source deduplication is
+therefore explicitly unsupported, not accepted. Existing queue and native
+notification behavior is retained. No production switch or public publication
+is planned as part of this private candidate preparation.
+
+Required before private distribution: exact candidate commit CI, clean
+source-derived archive and verification, isolated extracted-archive testing,
+and accurate compatibility claims. The outstanding interactive Windows,
+provider authentication, signing and public review gates remain in force.

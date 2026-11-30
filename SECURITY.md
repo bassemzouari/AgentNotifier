@@ -21,8 +21,8 @@ docs/public-readiness.md in the source checkout for remaining review gates.
 
 Until a stable release is approved, all versions are private release candidates
 or development builds. No guaranteed maintenance duration, response time or
-automatic update service is offered. The licensed private portable candidate is v0.7.0-rc.1; review each
-candidate independently before installation.
+automatic update service is offered. The licensed private portable candidates
+remain subject to independent acceptance before installation.
 
 - Windows 11 x64 and Python 3.12: operationally tested on one workstation.
 - Windows Server 2022 / Python 3.12 and Windows Server 2025 / Python 3.12

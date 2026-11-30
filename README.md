@@ -7,7 +7,7 @@ notifications, and maintains a small SQLite task/event store. Substantive coding
 tasks notify by default; routine diagnostics and explicitly muted tasks do not.
 It does not change ChatGPT browser notification behavior.
 
-## Private release candidate v0.7.0-rc.1
+## Private release candidate v0.7.0-rc.3 (preparation)
 
 This repository extracts the working local implementation into an isolated,
 version-controlled checkout. The production installation is separate. The native configuration planner, versioned runtime and guarded migration have passed fixture and production acceptance on Windows. The portable Windows x64 ZIP is the recommended clean-install distribution for this private release candidate, not a stable release. See the remaining acceptance limits. Existing managed installations can stay on the accepted runtime when payloads are unchanged.
