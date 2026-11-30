@@ -239,8 +239,13 @@ backup directory. The fingerprint is a consistency check, not authentication.
 
 A retained retired registration is reserved, not available for another
 installation to claim. Existing enable operations refuse it. The portable
-archive plan recognizes it as retired, but still requires manual review of
-the receipt and all external references. Custom, conflicting or partial
+archive plan recognizes it as retired and requires the external receipt via
+`--sender-receipt PATH` for both `archive-plan` and `archive`. It validates
+the original installation path, user, generation, runtime and exact retired
+registry inventory again before moving the directory. A different retired
+registration or missing receipt blocks automatic archival. The receipt stays
+outside the tree; restore the directory first, then restore sender ownership.
+Manual review of all external references remains required. Custom, conflicting or partial
 registrations require manual handling. The installer lock does not prevent
 arbitrary external registry writers. No automatic registry-key deletion,
 preference reset, history deletion or ownership transfer is performed.

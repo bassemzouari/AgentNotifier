@@ -424,7 +424,19 @@ def _archive_fingerprint(root):
     return digest.hexdigest()
 
 
-def archive_plan(root):
+def _verify_retired_sender_receipt(root, receipt_path):
+    import configure_toast_identity as identity
+    from plan_recovery_task import _receipt_path
+    path = _receipt_path(root, receipt_path)
+    expected = identity._retirement_receipt(root)
+    if store.read_json(path) != expected:
+        raise store.StoreError("Invalid or foreign sender retirement receipt")
+    if identity.registry_values() != identity.retired_values(expected["fingerprint"]):
+        raise store.StoreError("Retired sender registration does not match receipt")
+    return expected["fingerprint"]
+
+
+def archive_plan(root, sender_receipt=None):
     root,archive=_archive_paths(root)
     if archive.exists():
         raise store.StoreError("Archive destination already exists")
@@ -437,9 +449,13 @@ def archive_plan(root):
     if report["sender"]=="other_or_conflicting_registration" and not report["sender_config_present"]:
         blockers=[v for v in blockers if v!="sender_review_required"]
         manual_reviews.append("verify_other_or_conflicting_sender_is_unrelated")
+    sender_fingerprint = None
     if report["sender"]=="retired_registration" and not report["sender_config_present"]:
+        sender_fingerprint = _verify_retired_sender_receipt(root, sender_receipt)
         blockers=[v for v in blockers if v!="sender_review_required"]
-        manual_reviews.append("verify_retired_sender_receipt_and_external_references")
+        manual_reviews.append("verify_retired_sender_external_references")
+    elif sender_receipt is not None:
+        raise store.StoreError("Sender receipt supplied but matching retired sender is absent or configured")
     if report["known_recovery_task"]=="absent_or_unverifiable":
         blockers=[v for v in blockers if v!="scheduler_review_required"]
         manual_reviews.append("verify_named_scheduler_task_absent_or_unrelated")
@@ -451,8 +467,8 @@ def archive_plan(root):
     return {"mode":"archive_plan","root":str(root),"archive":str(archive),
             "generation":report["runtime"]["generation"],"fingerprint":fingerprint,
             "manual_review_required":True,"manual_reviews":manual_reviews,
-            "sender":report["sender"],"known_recovery_task":report["known_recovery_task"],
-            "changed":False}
+            "sender":report["sender"],"sender_fingerprint":sender_fingerprint,
+            "known_recovery_task":report["known_recovery_task"],"changed":False}
 
 
 def _require_archive_confirmation(generation,fingerprint,confirmed):
@@ -462,11 +478,11 @@ def _require_archive_confirmation(generation,fingerprint,confirmed):
         raise store.StoreError("Require reviewed generation, fingerprint and explicit confirmation")
 
 
-def archive_installation(root,generation,fingerprint,confirmed=False):
+def archive_installation(root,generation,fingerprint,confirmed=False,sender_receipt=None):
     """Rename a fully reviewed, quiescent portable root; never delete."""
     _require_archive_confirmation(generation,fingerprint,confirmed)
     root,archive=_archive_paths(root)
-    plan=archive_plan(root)
+    plan=archive_plan(root,sender_receipt)
     if plan["generation"]!=generation or plan["fingerprint"]!=fingerprint:
         raise store.StoreError("Archive plan changed; inspect again")
     # Existing launchers do not honor a global quiescence lock. The operator
@@ -502,19 +518,25 @@ def main():
     parser.add_argument("--home", type=Path, default=Path.home(), help="Target home for decommission-plan")
     parser.add_argument("--expect-generation",type=int)
     parser.add_argument("--expect-fingerprint")
+    parser.add_argument("--sender-receipt", type=Path,
+                        help="External retirement receipt for archive-plan and archive")
     parser.add_argument("--confirm-quiescent",action="store_true",
                         help="Confirm external reference/process review, stopped launches and backup")
     parser.add_argument("operation", choices=("plan", "install", "stage", "decommission-plan",
                                              "archive-plan","archive","restore"))
     a = parser.parse_args()
     try:
+        if a.sender_receipt is not None and a.operation not in ("archive-plan","archive"):
+            raise store.StoreError("Sender receipt is only supported for archive-plan and archive")
         if a.operation=="decommission-plan":
             result=decommission_plan(a.root,a.home)
         elif a.operation=="archive-plan":
-            result=archive_plan(a.root)
-        elif a.operation in ("archive","restore"):
-            operation=archive_installation if a.operation=="archive" else restore_installation
-            result=operation(a.root,a.expect_generation,a.expect_fingerprint,a.confirm_quiescent)
+            result=archive_plan(a.root,a.sender_receipt)
+        elif a.operation=="archive":
+            result=archive_installation(a.root,a.expect_generation,a.expect_fingerprint,
+                                        a.confirm_quiescent,a.sender_receipt)
+        elif a.operation=="restore":
+            result=restore_installation(a.root,a.expect_generation,a.expect_fingerprint,a.confirm_quiescent)
         else:
             result={"plan":plan,"install":install,"stage":stage}[a.operation](a.root)
         print(json.dumps(result))
