@@ -12,7 +12,7 @@ authentication are required for their respective execution modes.
 From a clean, committed source checkout with the documented Windows compiler:
 
     New-Item -ItemType Directory -Force dist
-    python scripts/package_release.py --version 0.7.0-rc.1 --output dist/AgentNotifier-0.7.0-rc.1-win-x64.zip
+    python scripts/package_release.py --version 0.7.0-rc.2 --output dist/AgentNotifier-0.7.0-rc.2-win-x64.zip
 
 The packager reads an explicit allowlist from the exact Git commit and builds
 the helper in a fresh temporary source tree. The archive contains no runtime
