@@ -11,7 +11,7 @@ PowerShell example (from an existing authorized named ACPX session):
     $project = 'E:\path\to\project'
     $session = 'my-session'
     $record = acpx.cmd --cwd $project --format quiet claude sessions show $session
-    python $n queue --agent claude --cwd $project --session $session --record $record --file 'E:\path\to\prompt.txt' --timeout 600 --watch-timeout 900
+    python $n queue --agent claude --cwd $project --session $session --record $record --file 'E:\path\to\prompt.txt' --submit-timeout 120 --watch-timeout 900
     python $n status --active
 
 Use a fresh task-owned named session when appropriate. Use ACPX's documented
@@ -42,9 +42,16 @@ active, recover its correlation:
 Never infer a request ID from another task. An unacknowledged submission has
 unknown outcome; inspect ACPX and do not automatically resubmit. If both the
 receipt and its persistence are lost, automatic correlation is impossible.
-Submission has the requested timeout plus 60 seconds acknowledgement grace.
-Watch timeout is independent. These timeouts are not proof that the underlying
-agent has stopped. Watcher recovery replays journal evidence, not prompts.
+The queue imposes no agent response deadline by default: omit `--timeout`
+to inherit ACPX configuration (a configured project/global deadline still
+applies). Specify a positive `--timeout` only for an intentional execution
+budget. The submission acknowledgement wait is independently bounded by
+`--submit-timeout` (default 120 seconds), and the passive observer by
+`--watch-timeout` (default 3600 seconds). Submission expiry is ambiguous,
+not proof of cancellation; watcher expiry never cancels the agent.
+Resume observation of the exact acknowledged request, never replay the prompt.
+Investigate possible stalls using request identity, owner liveness, terminal
+events, provider status and task-specific evidence before cancellation.
 
 One watcher owns a task at a time using PID and process creation identity.
 No always-running service or automatic reboot recovery is installed. Existing

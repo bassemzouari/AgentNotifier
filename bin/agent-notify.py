@@ -591,8 +591,10 @@ def queue_register(a):
         raise ValueError("Explicit simple record and named session required")
     path=Path(a.file).resolve(strict=True)
     if not path.is_file(): raise ValueError("Prompt file must be a regular file")
-    if not 1<=a.watch_timeout<=86400 or not 1<=a.timeout<=86400:
-        raise ValueError("Timeout out of range")
+    if not 1<=a.watch_timeout<=86400 or not 1<=a.submit_timeout<=86400:
+        raise ValueError("Observation or submission timeout out of range")
+    if a.timeout is not None and not 1<=a.timeout<=86400:
+        raise ValueError("Explicit execution timeout out of range")
     a.notify=(a.agent!="fixture") if a.notify is None else a.notify
     if os.environ.get("AGENT_NOTIFY_MUTE")=="1": a.notify=False
     if a.events==DEFAULT_EVENTS: a.events=QUEUE_EVENTS
@@ -611,14 +613,17 @@ def queue_register(a):
         raise ValueError("Session identity lookup timed out; no submission attempted") from exc
     if scoped.returncode or scoped.stdout.strip()!=a.record:
         raise ValueError("Named session does not match the exact cwd and record")
-    cmd += ["--auth-policy",a.auth_policy,*permission,"--no-fs","--no-terminal",
-            "--timeout",str(a.timeout),a.agent,"prompt","--session",a.session,
+    cmd += ["--auth-policy",a.auth_policy,*permission,"--no-fs","--no-terminal"]
+    # Omission preserves ACPX configuration; no wrapper-imposed agent deadline.
+    if a.timeout is not None:
+        cmd += ["--timeout",str(a.timeout)]
+    cmd += [a.agent,"prompt","--session",a.session,
             "--expect-record",a.record,"--no-wait","--file",str(path)]
     tid=new_task(a,"acpx-queue",(a.record,a.session))
     emit({"task_id":tid,"event":"submitting"},sys.stderr)
     try:
         result=subprocess.run(cmd,stdin=subprocess.DEVNULL,capture_output=True,text=True,
-                              encoding="utf-8",errors="replace",timeout=a.timeout+60,env=queue_environment(a.notify))
+                              encoding="utf-8",errors="replace",timeout=a.submit_timeout,env=queue_environment(a.notify))
         if result.returncode!=0:
             raise ValueError("Submission not acknowledged")
         request=queue_ack(result.stdout,a.record)
@@ -1413,8 +1418,9 @@ def main():
     q.add_argument("--file",required=True)
     q.add_argument("--auth-policy",choices=["fail","skip"],default="fail")
     q.add_argument("--permission-policy")
-    q.add_argument("--timeout",type=int,default=3600)
-    q.add_argument("--watch-timeout",type=int,default=3600)
+    q.add_argument("--timeout",type=int,default=None,help="Optional ACPX response deadline in seconds; omitted inherits ACPX configuration")
+    q.add_argument("--submit-timeout",type=int,default=120,help="Bounded acknowledgement wait in seconds; expiry is not agent cancellation")
+    q.add_argument("--watch-timeout",type=int,default=3600,help="Bounded passive observer lifetime, independent of agent execution")
     q.set_defaults(fn=queue_register)
     w=sub.add_parser("queue-watch")
     w.add_argument("id"); w.add_argument("--watch-timeout",type=int,default=3600)
