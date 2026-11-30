@@ -229,7 +229,7 @@ the preview as well as the health record. The record is bounded to one row;
 it is not a historical log. Errors retain aggregate counts rather than raw
 exception text or agent content. Old releases ignore this additive table.
 The next cycle replaces the prior summary. No notification or task history
-is removed. Recovery-owned passive worker containment is described below; independently launched watchers remain outside that scope.
+is removed. Recovery-owned and independently launched passive worker containment are described below.
 
 
 ## Recovery-owned Windows process containment
@@ -252,9 +252,9 @@ A job-assignment incompatibility (e.g. an incompatible enclosing job) fails
 closed. No job policy is changed for the enclosing process.
 
 Scope: combined recovery-cycle and explicit queue-recover launches only.
-Independently launched queue-watch workers (including the original detached
-queue submission observer) retain their previous cleanup behavior. This
-is process lifetime containment, not a security sandbox or a guarantee for
+The separate inner job for independently launched queue-watch workers is
+described below. This is process lifetime containment, not a security
+sandbox or a guarantee for
 processes created by out-of-job brokers. Windows documentation describes
 creation-time assignment and last-handle closure; no claim is made about
 every possible kernel-level interruption during CreateProcessW itself.
@@ -288,3 +288,29 @@ Children keep their existing environment; this change does not repair
 arbitrary third-party subprocess PATH requirements. Stable launchers
 still require a working Python interpreter. Explicit relative or network
 PATH configurations are not supported by this resolver.
+
+
+## Independently launched passive watchers
+
+The original detached queue-watch process still survives submission-process
+exit. It now owns a separate kill-on-close job containing its passive ACPX
+watch command and descendants. Recovery-owned queue-watch processes use
+the same inner job, nested within the recovery supervisor's job. Both jobs
+are created and assigned at process creation, without post-launch attach.
+The job handles are non-inheritable.
+
+The passive observer's stdout is an anonymous binary pipe. Only its writer
+and a NUL standard-input/error handle are explicitly inherited by the
+child. The existing bounded reader and exact request correlation remain
+unchanged. Raw NDJSON is not persisted. On exit or timeout the watcher
+closes its job before closing the pipe, so surviving descendants cannot
+hold the pipe open indefinitely within the contained tree. If job or pipe
+setup fails, observation remains unresolved; no uncontained fallback or
+prompt resubmission occurs.
+
+This extends containment to new detached and manually launched queue-watch
+processes, without terminating existing ACPX owners or unrelated processes.
+Older already-running watchers remain pinned to their old runtime. The
+same Windows job compatibility and out-of-job broker limitations apply.
+Synthetic regression tests exercise stdout/EOF, nested jobs, and detached
+watcher survival after submitter exit followed by abrupt watcher death.
