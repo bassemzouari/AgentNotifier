@@ -424,3 +424,22 @@ requests resolved to their independently captured native hook identities.
 The production adapter is unchanged. This verifies the scoped lookup
 mechanism, not exclusive request ownership, adversarial concurrency,
 replay handling or durable suppression. Those remain separate gates.
+
+### Competing native submission: demonstrated ownership ambiguity
+
+The isolated OpenCode 1.19.6 / ACPX 0.23.0 competing fixture passed in
+66.393 seconds. A test-only plugin submitted a second native prompt through
+its SDK into the same session, while the loopback provider withheld its
+response until the distinct native submission was recorded. One ACPX queue
+request completed; its journal contained assistant identities resolving to
+both native user-message parents, including the independently submitted one.
+This is a concrete counterexample to treating request-scoped assistant
+identity or native parent lookup alone as proof of request ownership. Even a
+single observed parent may be foreign if other updates are absent. Do not
+implement singleton matching or suppress by journal interval. Require an
+explicit admission-to-native-turn binding or independently verified exclusive
+session ownership; retain existing delivery behavior until then.
+The competing fixture is opt-in and uses the same isolated synthetic provider
+and recorder as the sequential test; no production adapter is changed.
+Reproduce with the same fixture environment and `-k competing` instead of
+`-k persistent`. The stricter final assertion requires both native parents.
