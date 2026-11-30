@@ -376,6 +376,44 @@ class ArchiveTests(unittest.TestCase):
         with patch.object(p,"_scheduler_inventory",return_value="unverifiable"):
             with self.assertRaises(s.StoreError):p.archive_plan(self.root)
 
+    def test_retired_sender_receipt_required_and_rechecked_before_archive(self):
+        import configure_toast_identity as identity
+        with patch("plan_recovery_task.current_user_sid", return_value="S-1-5-21-100-200-300-1001"):
+            receipt = identity._retirement_receipt(self.root)
+            path = self.base / "sender-receipt.json"
+            s.atomic_json(path, receipt)
+            values = identity.retired_values(receipt["fingerprint"])
+            with patch.object(p, "_sender_inventory", return_value="retired_registration"), \
+                 patch.object(identity, "registry_values", return_value=values) as registry:
+                before = self.snapshot(self.root)
+                with self.assertRaises(s.StoreError):
+                    p.archive_plan(self.root)
+                plan = p.archive_plan(self.root, path)
+                self.assertEqual(plan["sender_fingerprint"], receipt["fingerprint"])
+                self.assertEqual(self.snapshot(self.root), before)
+                s.atomic_json(path, {**receipt, "generation": 99})
+                with self.assertRaises(s.StoreError):
+                    p.archive_installation(self.root, plan["generation"], plan["fingerprint"], True, path)
+                s.atomic_json(path, receipt)
+                registry.return_value = identity.retired_values("0"*64)
+                with self.assertRaises(s.StoreError):
+                    p.archive_installation(self.root, plan["generation"], plan["fingerprint"], True, path)
+                self.assertEqual(self.snapshot(self.root), before)
+                registry.return_value = values
+                result = p.archive_installation(self.root, plan["generation"], plan["fingerprint"], True, path)
+                archive = Path(result["archive"])
+                self.assertEqual(self.snapshot(archive), before)
+                p.restore_installation(self.root, plan["generation"], plan["fingerprint"], True)
+                self.assertEqual(self.snapshot(self.root), before)
+                self.assertEqual(s.read_json(path), receipt)
+                self.assertEqual(registry.return_value, values)
+
+    def test_sender_receipt_refused_when_sender_absent(self):
+        path = self.base / "sender-receipt.json"
+        s.atomic_json(path, {"fixture": True})
+        with self.assertRaises(s.StoreError):
+            p.archive_plan(self.root, path)
+
     def test_shared_root_refused_for_both_directions(self):
         for root in (Path.home(),Path.home()/".agents",Path.home()/".agents"/"child"):
             with self.subTest(root=root):
