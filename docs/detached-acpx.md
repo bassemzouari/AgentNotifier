@@ -267,3 +267,24 @@ The real-process regression fixture verifies normal exit with a surviving
 grandchild, deadline expiry, abrupt termination of the supervisor, and an
 unrelated sibling remaining alive. All fixtures are synthetic; no prompt
 or authenticated agent session is submitted.
+
+
+## Executable resolution across launch environments
+
+The runtime resolves exact supported CLI filenames from absolute local-drive
+entries in the process PATH first, followed by configured machine and user
+PATH registry values. The fallback is read-only; duplicate directories,
+relative entries, implicit current-directory search and UNC paths are
+excluded. REG_EXPAND_SZ values are expanded in the existing environment.
+No PATH is written or globally refreshed. The first matching executable
+retains precedence; ACPX queue/watch still requires its exact pinned
+package version and entry point. A conflicting earlier install is not
+silently skipped in favor of another package.
+
+doctor exposes executable_sources (process_path, configured_path or
+missing) for ACPX and Node without printing directory paths. Discovery is
+not proof of authentication, adapter availability or supported protocol.
+Children keep their existing environment; this change does not repair
+arbitrary third-party subprocess PATH requirements. Stable launchers
+still require a working Python interpreter. Explicit relative or network
+PATH configurations are not supported by this resolver.
