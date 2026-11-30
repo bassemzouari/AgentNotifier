@@ -1,5 +1,7 @@
 """Portable installer tests; no production files or external configuration."""
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import shutil
 import subprocess
@@ -148,6 +150,106 @@ class PortableTests(unittest.TestCase):
         s.atomic_json(self.source / p.MANIFEST, metadata)
         with self.assertRaises(s.StoreError):
             p.verify_bundle(self.source)
+
+
+class DecommissionTests(unittest.TestCase):
+    setUp=PortableTests.setUp
+    tearDown=PortableTests.tearDown
+    seal=PortableTests.seal
+    install=PortableTests.install
+
+    def inventory(self):
+        home=self.base/"home"
+        home.mkdir(exist_ok=True)
+        with patch.object(p,"_sender_inventory",return_value="absent"), \
+             patch.object(p,"_scheduler_inventory",return_value="absent_or_unverifiable"):
+            return p.decommission_plan(self.root,home)
+
+    def test_fresh_install_plan_preserves_exact_files(self):
+        self.install()
+        before={str(f.relative_to(self.root)):f.read_bytes() for f in self.root.rglob("*") if f.is_file()}
+        plan=self.inventory()
+        self.assertEqual(plan["state"],{"status":"absent"})
+        self.assertEqual(plan["known_native_configs"]["claude"],"absent")
+        self.assertFalse(plan["changed"])
+        self.assertFalse(plan["removal_authorized"])
+        self.assertIn("scheduler_review_required",plan["findings"])
+        self.assertEqual(before,{str(f.relative_to(self.root)):f.read_bytes() for f in self.root.rglob("*") if f.is_file()})
+
+    def test_shared_root_refused_before_external_inspection(self):
+        home=self.base/"home"
+        home.mkdir()
+        for root in (home,home/".agents",home/".agents"/"notifier",self.base,Path.home()/".agents"):
+            with self.subTest(root=root),patch.object(p,"_hook_inventory") as hooks:
+                with self.assertRaises(s.StoreError):p.decommission_plan(root,home)
+                hooks.assert_not_called()
+
+    def test_migrated_root_refused(self):
+        self.install()
+        (self.root/"notification-state/runtime-migration").mkdir()
+        with self.assertRaises(s.StoreError):self.inventory()
+
+    def test_missing_portable_legal_inventory_refused(self):
+        self.install()
+        (self.root/"legal/0.6.0-dev.1/LICENSE").unlink()
+        with self.assertRaises(s.StoreError):self.inventory()
+
+    def test_hook_reference_and_unsettled_state_are_reported_without_writes(self):
+        self.install()
+        home=self.base/"home";home.mkdir()
+        config=home/".claude/settings.json";config.parent.mkdir()
+        config.write_text(json.dumps({"hooks":{"example":[{"command":str(self.root/"bin/agent_notify_native.py")}]},"private":"PRIVATE_FIXTURE"}),encoding="utf-8")
+        original=config.read_bytes()
+        malformed=home/".codex/hooks.json";malformed.parent.mkdir()
+        malformed.write_text("{",encoding="utf-8")
+        db=self.root/"notification-state/tasks.sqlite3"
+        with closing(sqlite3.connect(db)) as c, c:
+            c.executescript("CREATE TABLE tasks(ended TEXT); INSERT INTO tasks VALUES(NULL); CREATE TABLE events(delivery TEXT); INSERT INTO events VALUES('claimed');")
+        before=db.read_bytes()
+        (self.root/"unrelated.txt").write_text("keep",encoding="utf-8")
+        report=self.inventory()
+        self.assertEqual(report["state"]["open_tasks"],1)
+        self.assertEqual(report["state"]["claimed_task_events"],1)
+        self.assertEqual(report["known_native_configs"]["claude"],"possible_reference")
+        self.assertEqual(report["known_native_configs"]["codex"],"unverifiable")
+        self.assertEqual(report["unexpected_root_entries"],1)
+        for finding in ("unsettled_state","partial_state_schema","native_hook_review_required","unexpected_root_entries"):
+            self.assertIn(finding,report["findings"])
+        self.assertNotIn("PRIVATE_FIXTURE",json.dumps(report))
+        self.assertEqual(config.read_bytes(),original)
+        self.assertEqual(db.read_bytes(),before)
+
+    def test_wal_database_not_opened(self):
+        self.install()
+        db=self.root/"notification-state/tasks.sqlite3"
+        with closing(sqlite3.connect(db)) as c, c:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("CREATE TABLE fixture(value TEXT)")
+        before=db.read_bytes()
+        with patch.object(p.sqlite3,"connect") as connect:
+            plan=self.inventory()
+            connect.assert_not_called()
+        self.assertEqual(plan["state"]["status"],"unsupported_or_wal_journal_mode")
+        self.assertEqual(db.read_bytes(),before)
+        self.assertFalse(db.with_name(db.name+"-shm").exists())
+
+    def test_scheduler_reference_is_conservative(self):
+        from plan_recovery_task import NS
+        from xml.etree.ElementTree import Element,SubElement,tostring
+        task=Element("{"+NS+"}Task")
+        actions=SubElement(task,"{"+NS+"}Actions")
+        action=SubElement(actions,"{"+NS+"}Exec")
+        SubElement(action,"{"+NS+"}Arguments").text=str(self.root/"bin/agent-notify.py")
+        with patch.object(p.subprocess,"run",return_value=subprocess.CompletedProcess([],0,tostring(task),b"")):
+            self.assertEqual(p._scheduler_inventory(self.root),"possible_reference")
+        redirected=b'<?xml version="1.0" encoding="UTF-16"?>'+tostring(task)
+        with patch.object(p.subprocess,"run",return_value=subprocess.CompletedProcess([],0,redirected,b"")):
+            self.assertEqual(p._scheduler_inventory(self.root),"possible_reference")
+        ambiguous=redirected.replace(b"Arguments>",b"Arguments>"+bytes([255]),1)
+        with patch.object(p.subprocess,"run",return_value=subprocess.CompletedProcess([],0,ambiguous,b"")):
+            self.assertEqual(p._scheduler_inventory(self.root),"unverifiable")
+        with patch.object(p.subprocess,"run",return_value=subprocess.CompletedProcess([],1,b"",b"denied")):
+            self.assertEqual(p._scheduler_inventory(self.root),"absent_or_unverifiable")
 
 
 if __name__ == "__main__":

@@ -29,3 +29,6 @@ coverage.xml
 local-config/
 
 .agent-notifier-config-backups/
+
+# Local acceptance evidence; never package or publish implicitly.
+/artifacts/

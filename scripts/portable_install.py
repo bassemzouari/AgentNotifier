@@ -6,16 +6,18 @@ Verify the published archive digest before extraction or execution.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 import runtime_manager as manager
 import runtime_store as store
@@ -190,13 +192,178 @@ def stage(root, source=SOURCE):
         return {**result, "activated": False, "current": store.pointer(root)["current"]}
 
 
+def _mentions_root(value, root):
+    # Conservative reference detection, not ownership authorization. Match
+    # canonical slash/case variants and JSON-escaped Windows path literals.
+    if isinstance(value, str):
+        slash=chr(92)
+        normalized=value.replace(slash*2,slash).replace("/",slash).casefold()
+        target=str(root).replace("/",slash).casefold()
+        return target in normalized
+    if isinstance(value, list):
+        return any(_mentions_root(v, root) for v in value)
+    if isinstance(value, dict):
+        return any(_mentions_root(v, root) for v in value.values())
+    return False
+
+
+def _hook_inventory(home, root):
+    import configure_native as hooks
+    result={}
+    for agent in sorted(hooks.INVENTORY):
+        try:
+            path=hooks.safe_path(home,hooks.relative(agent))
+            raw=hooks.read(path)
+            if raw is None:
+                result[agent]="absent"
+            else:
+                value=raw.decode("utf-8-sig") if agent=="opencode" else hooks.decode(raw)
+                result[agent]="possible_reference" if _mentions_root(value,root) else "no_literal_reference"
+        except (OSError,ValueError,TypeError,RecursionError):
+            result[agent]="unverifiable"
+    return result
+
+
+def _sender_inventory(root):
+    import configure_toast_identity as identity
+    try:
+        values=identity.registry_values()
+        if values is None:return "absent"
+        if values==identity.expected_values(root):return "owned_registration"
+        marker=values.get("AgentNotifierRoot")
+        if marker and isinstance(marker[0],str) and _mentions_root(marker[0],root):
+            return "possible_reference"
+        return "other_or_conflicting_registration"
+    except (OSError,ValueError,TypeError,KeyError):
+        return "unverifiable"
+
+
+def _scheduler_inventory(root):
+    # Exact known task name, current account's accessible Task Scheduler view.
+    # A nonzero result is not proof of absence (access denial/localization).
+    from plan_recovery_task import TASK_NAME,NS
+    try:
+        proc=subprocess.run([str(Path(os.environ["SystemRoot"])/"System32/schtasks.exe"),
+                             "/Query","/TN",chr(92)+TASK_NAME,"/XML"],
+                            stdin=subprocess.DEVNULL,capture_output=True,timeout=10,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+        if proc.returncode or len(proc.stdout)>1024*1024:
+            return "absent_or_unverifiable"
+        try:
+            xml=ET.fromstring(proc.stdout)
+        except ET.ParseError:
+            # schtasks can declare UTF-16 while redirecting ASCII-compatible
+            # bytes. Decode only unambiguous ASCII; never guess a codepage.
+            if not proc.stdout.isascii():
+                raise
+            xml=ET.fromstring(proc.stdout.decode("ascii"))
+        actions=xml.find("{"+NS+"}Actions")
+        if actions is None:return "unverifiable"
+        return ("possible_reference" if any(_mentions_root(v.text or "",root) for v in actions.iter())
+                else "no_literal_reference")
+    except (OSError,ValueError,KeyError,subprocess.SubprocessError,ET.ParseError):
+        return "unverifiable"
+
+
+def _state_inventory(root):
+    path=store.safe(root/"notification-state/tasks.sqlite3")
+    # Do not open a database with live/recovery sidecars. A quiescent DB is
+    # still required for any later archival; this is not a process exclusion lock.
+    if any(store.safe(path.with_name(path.name+suffix)).exists()
+           for suffix in ("-wal","-shm","-journal")):
+        return {"status":"sidecars_present"}
+    if not path.exists():return {"status":"absent"}
+    try:
+        # WAL-mode databases can create shared-memory files even when
+        # opened read-only. Refuse them rather than alter the inventory.
+        with path.open("rb") as stream:
+            header=stream.read(100)
+        if len(header)<100 or header[:16]!=b"SQLite format 3"+bytes([0]):
+            return {"status":"unverifiable"}
+        if header[18:20]!=bytes([1,1]):
+            return {"status":"unsupported_or_wal_journal_mode"}
+        with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True,timeout=3)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            if db.execute("PRAGMA quick_check").fetchall()!=[("ok",)]:
+                return {"status":"integrity_failed"}
+            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            counts={}
+            for table,where,key in (
+                ("tasks","ended IS NULL","open_tasks"),
+                ("native_sessions","active<>0","active_native_sessions"),
+                ("events","delivery='claimed'","claimed_task_events"),
+                ("native_events","delivery='claimed'","claimed_native_events"),
+                ("queued_requests","request_id IS NULL","unacknowledged_queue_records")):
+                counts[key]=db.execute("SELECT count(*) FROM "+table+" WHERE "+where).fetchone()[0] if table in tables else None
+            return {"status":"read_only_snapshot",**counts}
+    except (OSError,sqlite3.Error):
+        return {"status":"unverifiable"}
+
+
+def decommission_plan(root, home=None):
+    """Non-mutating inventory, never a declaration that removal is safe."""
+    root=store.safe(root)
+    home=store.safe(Path.home() if home is None else home)
+    if ".." in root.parts or ".." in home.parts:
+        raise store.StoreError("Noncanonical inventory path")
+    for target_home in (home,store.safe(Path.home())):
+        shared=target_home/".agents"
+        if root==target_home or root in target_home.parents or root==shared or shared in root.parents:
+            raise store.StoreError("Refuse shared or home installation root")
+    root=store.verify_root(root)
+    pointer=store.pointer(root)
+    if pointer["current"] is None:
+        raise store.StoreError("Require an activated portable installation")
+    if store.safe(root/"notification-state/runtime-migration").exists():
+        raise store.StoreError("Migrated legacy root is not a portable installation")
+    # Format-2 portable installations retain the license inventory per version.
+    # This is eligibility evidence, not proof of exclusive directory ownership.
+    legal=store.safe(root/"legal"/pointer["current"])
+    if not legal.is_dir() or {p.name for p in legal.iterdir()}!=set(LEGAL_FILES):
+        raise store.StoreError("Missing portable legal inventory")
+    for name in LEGAL_FILES:
+        if not store.safe(legal/name).is_file():
+            raise store.StoreError("Invalid portable legal inventory")
+    runtime=manager.status(root)
+    if not runtime["active_valid"]:
+        raise store.StoreError("Active runtime is invalid")
+    allowed={store.MARKER,"bin","releases","notification-state","legal","current.json","install.lock"}
+    unexpected=sum(item.name not in allowed for item in root.iterdir())
+    state=_state_inventory(root)
+    hooks=_hook_inventory(home,root)
+    sender=_sender_inventory(root)
+    scheduler=_scheduler_inventory(root)
+    configured=store.safe(root/"notification-state/toast-identity.json").exists()
+    findings=[]
+    if unexpected:findings.append("unexpected_root_entries")
+    if any(v!="verified" for v in runtime["releases"].values()):findings.append("unverified_release")
+    if state["status"] not in ("absent","read_only_snapshot"):findings.append("state_unverifiable_or_busy")
+    if state["status"]=="read_only_snapshot" and any(v is None for v in state.values()):
+        findings.append("partial_state_schema")
+    if any(isinstance(v,int) and v>0 for v in state.values()):findings.append("unsettled_state")
+    if any(v in ("possible_reference","unverifiable") for v in hooks.values()):findings.append("native_hook_review_required")
+    if configured or sender!="absent":findings.append("sender_review_required")
+    if scheduler!="no_literal_reference":findings.append("scheduler_review_required")
+    return {"mode":"decommission_plan","root":str(root),"runtime":runtime,
+            "state":state,"known_native_configs":hooks,"sender":sender,
+            "sender_config_present":configured,"known_recovery_task":scheduler,
+            "unexpected_root_entries":unexpected,"findings":findings,
+            "removal_authorized":False,"changed":False,
+            "manual_gates":["stop_new_submissions","verify_all_pinned_processes_and_external_references",
+                            "rollback_owned_hook_transactions","disable_owned_sender_and_scheduler_if_applicable",
+                            "verify_quiescent_state_and_backup","separate_authorization_for_archival"]}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("operation", choices=("plan", "install", "stage"))
+    parser.add_argument("--home", type=Path, default=Path.home(), help="Target home for decommission-plan")
+    parser.add_argument("operation", choices=("plan", "install", "stage", "decommission-plan"))
     a = parser.parse_args()
     try:
-        result = {"plan": plan, "install": install, "stage": stage}[a.operation](a.root)
+        result = (decommission_plan(a.root,a.home) if a.operation=="decommission-plan" else
+                  {"plan": plan, "install": install, "stage": stage}[a.operation](a.root))
         print(json.dumps(result))
         return 0
     except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as exc:
