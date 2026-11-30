@@ -2,6 +2,8 @@
 
 ## Unreleased - portable archival
 
+- Archive and restore disabled recovery registrations with external verified receipts and exact reproducibility preflight; preserve application history.
+
 - Add fingerprint-guarded pause/resume of the fixed owned recovery task without deleting its registration or stopping instances.
 
 - Add transaction-backed selective detachment of shared JSON native hooks with reviewed checksums and reversible backups.

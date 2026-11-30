@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 
 import runtime_store as store
@@ -205,12 +207,213 @@ def change_enabled(root,pythonw,sid,operation,fingerprint):
                 "registration_retained":True}
 
 
+# Fixed-name registration archival. The caller validates ownership before
+# mutation. Recheck the full XML and security descriptor within the bridge.
+_REGISTRATION_CONTROL=r"""
+$ErrorActionPreference='Stop'
+[Console]::InputEncoding=[Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$r=[Console]::In.ReadToEnd() | ConvertFrom-Json
+$s=New-Object -ComObject Schedule.Service
+$s.Connect()
+$f=$s.GetFolder([string][char]92)
+$n='AgentNotifier-Recovery'
+function Snapshot($t) {
+    $sddl=[string]$t.GetSecurityDescriptor(15)
+    $sd=[Security.AccessControl.RawSecurityDescriptor]::new($sddl)
+    if($null -eq $sd.Owner -or $null -eq $sd.Group -or $null -eq $sd.DiscretionaryAcl -or $null -ne $sd.SystemAcl){throw 'Unsupported security descriptor'}
+    [ordered]@{xml=[string]$t.Xml;sddl=$sddl;enabled=[bool]$t.Enabled;state=[int]$t.State;instances=[int]$t.GetInstances(0).Count}
+}
+function RequireAbsent($name) {
+    $absent=$false
+    try {$null=$f.GetTask($name)}
+    catch {if($_.Exception.HResult -eq -2147024894){$absent=$true}else{throw}}
+    if(-not $absent){throw 'Task name already exists'}
+}
+function ReadDefinition([string]$xml) {
+    $doc=New-Object Xml.XmlDocument
+    $doc.LoadXml($xml)
+    $ns=New-Object Xml.XmlNamespaceManager($doc.NameTable)
+    $ns.AddNamespace('t','http://schemas.microsoft.com/windows/2004/02/mit/task')
+    if($doc.SelectSingleNode('/t:Task/t:Settings/t:Enabled',$ns).InnerText -ne 'false' -or $null -ne $doc.SelectSingleNode('/t:Task/t:RegistrationInfo/t:SecurityDescriptor',$ns)){throw 'Require disabled task with reproducible default descriptor'}
+    return ,@($doc,$ns)
+}
+function WithoutUri([string]$xml) {
+    $parts=ReadDefinition $xml
+    $doc=$parts[0];$ns=$parts[1]
+    $uri=$doc.SelectSingleNode('/t:Task/t:RegistrationInfo/t:URI',$ns)
+    if($null -ne $uri){$null=$uri.ParentNode.RemoveChild($uri)}
+    return $doc.DocumentElement.OuterXml
+}
+function Preflight {
+    $name=[string]$r.probe_name
+    if($name -notmatch '^AgentNotifier-Recovery-Preflight-[a-f0-9]{32}$'){throw 'Invalid probe name'}
+    RequireAbsent $name
+    $parts=ReadDefinition ([string]$r.xml)
+    $doc=$parts[0];$ns=$parts[1]
+    $uri=$doc.SelectSingleNode('/t:Task/t:RegistrationInfo/t:URI',$ns)
+    if($null -ne $uri){$uri.InnerText=([string][char]92)+$name}
+    $probe=$null
+    try {
+        # CREATE | DISABLE | IGNORE_REGISTRATION_TRIGGERS. Default
+        # registration reproduces the original permissions only if verified.
+        $probe=$f.RegisterTask($name,$doc.OuterXml,42,[string]$r.sid,$null,3,$null)
+        $check=Snapshot $probe
+        if($check.enabled -or $check.state -ne 1 -or $check.instances -ne 0 -or $check.sddl -cne $r.sddl -or (WithoutUri $check.xml) -cne (WithoutUri ([string]$r.xml))){throw 'Default registration cannot reproduce archived definition and security'}
+    } finally {
+        if($null -ne $probe){
+            if($probe.Enabled -or $probe.GetInstances(0).Count -ne 0){throw 'Preflight is not disabled and idle; inspect manually'}
+            $f.DeleteTask($name,0)
+            RequireAbsent $name
+        }
+    }
+}
+if($r.operation -eq 'restore'){
+    RequireAbsent $n
+    Preflight
+    $t=$f.RegisterTask($n,[string]$r.xml,42,[string]$r.sid,$null,3,$null)
+    Snapshot $t | ConvertTo-Json -Compress
+} else {
+    $t=$f.GetTask($n)
+    $before=Snapshot $t
+    if($r.operation -eq 'remove'){
+        if($before.xml -cne $r.xml -or $before.sddl -cne $r.sddl -or $before.enabled -or $before.state -ne 1 -or $before.instances -ne 0){throw 'Task changed or is not disabled and idle'}
+        Preflight
+        $t=$f.GetTask($n)
+        $before=Snapshot $t
+        if($before.xml -cne $r.xml -or $before.sddl -cne $r.sddl -or $before.enabled -or $before.state -ne 1 -or $before.instances -ne 0){throw 'Task changed during preflight'}
+        $f.DeleteTask($n,0)
+        RequireAbsent $n
+        @{removed=$true} | ConvertTo-Json -Compress
+    } elseif($r.operation -eq 'inspect'){
+        $before | ConvertTo-Json -Compress
+    } else {throw 'Invalid operation'}
+}
+"""
+
+
+def registration_control(operation="inspect",**fields):
+    probe_name="AgentNotifier-Recovery-Preflight-"+uuid.uuid4().hex if operation in ("remove","restore") else None
+    request=json.dumps({"operation":operation,**fields,"probe_name":probe_name},ensure_ascii=True).encode("ascii")
+    executable=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+    command=base64.b64encode(_REGISTRATION_CONTROL.encode("utf-16-le")).decode("ascii")
+    p=subprocess.run([str(executable),"-NoProfile","-NonInteractive","-EncodedCommand",command],
+                     input=request,capture_output=True,timeout=20,
+                     creationflags=subprocess.CREATE_NO_WINDOW)
+    if p.returncode or len(p.stdout)>65536:
+        message="Registration operation did not verify; inspect actual state before retrying"
+        if probe_name is not None:message+="; preflight name: "+probe_name
+        raise store.StoreError(message)
+    result=json.loads(p.stdout.decode("utf-8-sig"),object_pairs_hook=store.unique_object)
+    if operation=="remove":
+        if result!={"removed":True}:raise store.StoreError("Task removal not verified")
+    elif (not isinstance(result,dict) or set(result)!={"xml","sddl","enabled","state","instances"}
+            or not isinstance(result["xml"],str) or not isinstance(result["sddl"],str)
+            or not result["sddl"] or type(result["enabled"]) is not bool
+            or type(result["state"]) is not int or type(result["instances"]) is not int
+            or result["instances"]<0):
+        raise store.StoreError("Invalid registration snapshot")
+    return result
+
+
+def _registration_receipt(snapshot,root,pythonw,sid):
+    owned_definition(snapshot,root,pythonw,sid)
+    task=ET.fromstring(snapshot["xml"])
+    if task.find("{"+NS+"}RegistrationInfo/{"+NS+"}SecurityDescriptor") is not None:
+        raise store.StoreError("Explicit task security descriptor requires manual handling")
+    settings=task.find("{"+NS+"}Settings")
+    if settings is None or settings.findtext("{"+NS+"}Enabled")!="false":
+        raise store.StoreError("Pause the task before registration archival")
+    if snapshot["enabled"] or snapshot["state"]!=1 or snapshot["instances"]!=0:
+        raise store.StoreError("Require disabled idle registration")
+    payload={"version":1,"task_name":TASK_NAME,"root":str(root),"pythonw":str(pythonw),
+             "sid":sid,"xml":snapshot["xml"],"sddl":snapshot["sddl"]}
+    fingerprint=hashlib.sha256(json.dumps(payload,sort_keys=True,ensure_ascii=True,
+                                          separators=(",",":")).encode("ascii")).hexdigest()
+    return {**payload,"fingerprint":fingerprint}
+
+
+def _receipt_path(root,path):
+    if path is None:raise store.StoreError("Require an explicit external receipt path")
+    path=store.safe(path)
+    if ".." in path.parts or path==root or root in path.parents or not path.parent.is_dir():
+        raise store.StoreError("Receipt must be outside the installation in an existing directory")
+    return path
+
+
+def _write_receipt(path,receipt):
+    data=(json.dumps(receipt,ensure_ascii=True,indent=2)+chr(10)).encode("ascii")
+    if len(data)>65536:raise store.StoreError("Registration receipt too large")
+    if path.exists():raise store.StoreError("Receipt already exists; no overwrite")
+    temp=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent,prefix=".notifier-task-",delete=False) as f:
+            temp=Path(f.name);f.write(data);f.flush();os.fsync(f.fileno())
+        os.rename(temp,path)
+    finally:
+        if temp is not None and temp.exists():temp.unlink()
+    if store.read_json(path)!=receipt:
+        raise store.StoreError("Registration receipt verification failed")
+
+
+def _check_receipt(root,pythonw,sid,receipt,fingerprint):
+    if (set(receipt)!={"version","task_name","root","pythonw","sid","xml","sddl","fingerprint"}
+            or type(receipt["version"]) is not int or receipt["version"]!=1
+            or receipt["task_name"]!=TASK_NAME or receipt["root"]!=str(root)
+            or receipt["pythonw"]!=str(pythonw) or receipt["sid"]!=sid
+            or not isinstance(receipt["xml"],str) or not isinstance(receipt["sddl"],str)
+            or not receipt["sddl"]):
+        raise store.StoreError("Invalid or foreign registration receipt")
+    snapshot={"xml":receipt["xml"],"sddl":receipt["sddl"],"enabled":False,"state":1,"instances":0}
+    expected=_registration_receipt(snapshot,root,pythonw,sid)
+    if expected!=receipt or receipt["fingerprint"]!=fingerprint:
+        raise store.StoreError("Registration receipt checksum changed")
+    return receipt
+
+
+def removal_plan(root,pythonw,sid):
+    root=store.verify_root(root)
+    snapshot=registration_control()
+    owned_definition(snapshot,root,pythonw,sid)
+    ready=not snapshot["enabled"] and snapshot["state"]==1 and snapshot["instances"]==0
+    receipt=_registration_receipt(snapshot,root,pythonw,sid) if ready else None
+    return {"mode":"remove_plan","task_name":TASK_NAME,"enabled":snapshot["enabled"],
+            "running_instances":snapshot["instances"],"state":snapshot["state"],
+            "can_remove":ready,"fingerprint":None if receipt is None else receipt["fingerprint"],
+            "changed":False,"scheduler_history_retained":False}
+
+
+def archive_registration(root,pythonw,sid,operation,fingerprint,path):
+    if os.name!="nt" or operation not in ("remove","restore") or not isinstance(fingerprint,str) or not store.HASH.fullmatch(fingerprint):
+        raise store.StoreError("Require reviewed registration fingerprint and Windows")
+    root=store.verify_root(root)
+    path=_receipt_path(root,path)
+    with store.file_lock(root/"install.lock"):
+        if operation=="remove":
+            receipt=_registration_receipt(registration_control(),root,pythonw,sid)
+            if receipt["fingerprint"]!=fingerprint:
+                raise store.StoreError("Registration changed; inspect again")
+            _write_receipt(path,receipt)
+            registration_control("remove",xml=receipt["xml"],sddl=receipt["sddl"],sid=sid)
+            return {"mode":"removed","task_name":TASK_NAME,"receipt":str(path),
+                    "fingerprint":fingerprint,"notification_history_changed":False,
+                    "scheduler_history_retained":False}
+        receipt=_check_receipt(root,pythonw,sid,store.read_json(path),fingerprint)
+        after=registration_control("restore",xml=receipt["xml"],sddl=receipt["sddl"],sid=sid)
+        if _registration_receipt(after,root,pythonw,sid)!=receipt:
+            raise store.StoreError("Restored task differs; inspect actual disabled registration")
+        return {"mode":"restored","task_name":TASK_NAME,"enabled":False,
+                "fingerprint":fingerprint,"notification_history_changed":False,
+                "scheduler_history_retained":False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--xml", action="store_true", help="Print the proposed XML; no registration")
-    parser.add_argument("--operation",choices=("plan","pause-plan","pause","resume"),default="plan")
+    parser.add_argument("--operation",choices=("plan","pause-plan","pause","resume","remove-plan","remove","restore"),default="plan")
     parser.add_argument("--expect-fingerprint")
+    parser.add_argument("--receipt",type=Path)
     a = parser.parse_args()
     try:
         root = a.root.absolute()
@@ -221,8 +424,14 @@ def main():
         if a.operation!="plan":
             if a.xml:raise ValueError("--xml is only valid for generation")
             sid=current_user_sid()
-            result=(pause_plan(root,pythonw,sid) if a.operation=="pause-plan" else
-                    change_enabled(root,pythonw,sid,a.operation,a.expect_fingerprint))
+            if a.operation=="pause-plan":
+                result=pause_plan(root,pythonw,sid)
+            elif a.operation=="remove-plan":
+                result=removal_plan(root,pythonw,sid)
+            elif a.operation in ("remove","restore"):
+                result=archive_registration(root,pythonw,sid,a.operation,a.expect_fingerprint,a.receipt)
+            else:
+                result=change_enabled(root,pythonw,sid,a.operation,a.expect_fingerprint)
             print(json.dumps(result))
             return 0
         store.active_release(root)
