@@ -336,7 +336,10 @@ cross-source identity from timestamps, cwd, session names, or the most
 recent request. The next cross-source change requires an adapter-specific
 verified request-to-turn identity contract; until then retain current
 legacy persistent-owner behavior and avoid suppressing legitimate events.
-Codex authentication and hook trust testing remains deferred.
+At this historical checkpoint Codex authentication and hook trust testing
+was deferred. Later workstation native one-shot acceptance is recorded in
+[stable acceptance gates](stable-acceptance-gates.md); this does not
+establish detached Codex queue attribution.
 
 ### OpenCode 1.19.6 correlation boundary
 

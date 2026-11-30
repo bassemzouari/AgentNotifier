@@ -35,8 +35,10 @@ remain subject to independent acceptance before installation.
 - Detached ACPX queue monitoring: exact request tracking tested with ACPX
   0.23.0 and Claude. Other adapters and versions require separate acceptance.
 - Other OS/architecture combinations, arbitrary persistent-session
-  deduplication, native Codex trust acceptance, logon/reboot behavior and
-  visible notification actions: not fully accepted.
+  deduplication, interactive Codex permission/cancellation events,
+  logon/reboot behavior and visible notification actions: not fully accepted.
+  Native Codex 0.172.0 one-shot completion was history-confirmed after
+  official hook approval on the installed workstation runtime.
 
 The maintainer should review and approve a supported-version policy and private
 reporting channel before making the repository public. Do not infer guaranteed

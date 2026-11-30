@@ -1,6 +1,7 @@
 # Stable release acceptance gates
 
-Status at integrated source ee92ad3 (2026-11-30): private development.
+Status as of 2026-11-30: private development; workstation acceptance
+observed on installed runtime 0.7.1-dev.6 (generation 33).
 This is an evidence and decision checklist, not authorization to deploy,
 publish, provision credentials, change the scheduler, or interrupt Windows.
 
@@ -17,7 +18,7 @@ publish, provision credentials, change the scheduler, or interrupt Windows.
   environments executed the signature test; post-merge CI passed.
   This does not sign any existing release or establish a real trust anchor.
 - PR #38 aligned OpenCode owner presence with native validation at ee92ad3.
-  Six PR checks passed; post-merge CI was pending at this checkpoint.
+  Six PR checks passed; subsequent main CI passed.
 - The production version is independent of the portable release. Read-only
   recovery-health confirmed a settled, empty scheduled cycle. Task Scheduler
   operational logging was disabled, so trigger provenance is unverified.
@@ -29,10 +30,32 @@ publish, provision credentials, change the scheduler, or interrupt Windows.
 | Visual notification and fixed settings action | Fresh fixture toast in intended interactive desktop, correct text/banner and action; clicking opens Windows notification settings without changing settings | Dedicated authorized test desktop or coordinated user interaction; no personal foreground automation |
 | Logon trigger | Task-specific scheduler event proving logon origin, matching execution and fresh settled recovery cycle | Explicit approval for temporary diagnostic configuration and controlled logon; capture prior settings and restore them |
 | Reboot recovery | New boot boundary, fresh logon-triggered invocation, isolated known orphan recovered exactly once without prompt replay; preserved state | Explicit maintenance window and recovery plan; prefer disposable Windows environment |
-| Codex native integration | Official client trust accepted and authenticated synthetic turn produces one expected lifecycle notification | Available provider quota and official user trust flow; no policy bypass |
+| Codex native completion (accepted on workstation) | Official client trust accepted; authenticated synthetic turn produced exactly one history-confirmed completion | Repeat for other supported versions or materially changed hook definitions; permission and interrupt behavior remain unaccepted |
 | Signing | Independently trusted publisher public key and verified signature on exact release artifact; documented key custody, revocation and rotation | Owner-approved signing policy and secure key provisioning |
 | Support and distribution | Explicit supported OS, Python and agent versions, reporting channel, update and rollback policy | Maintainer decision |
 | Public release | Final exact-tag privacy, provenance, license, CI and artifact review; explicit publication approval | All required gates within approved scope |
+
+## Workstation acceptance update (2026-11-30)
+
+- Codex CLI 0.172.0: the client reported all four configured AgentNotifier
+  hooks enabled and initially untrusted. A bounded authenticated read-only
+  one-shot turn completed without a matching native event. After the owner
+  approved the hooks via the official UI, a fresh hooks/list query reported
+  all four trusted, with no configuration errors. A new synthetic ephemeral
+  turn returned the exact requested response, exited zero and invoked no
+  model tools. Its exact thread ID mapped to one settled native session
+  (sequence 1) and one turn_completed event, delivery history-confirmed.
+  No trust override was used. This establishes one-shot completion on the
+  installed runtime, not acceptance of every native hook event or IDE.
+- Anode 0.11.4 child session 2 was ready, with its lease available. The
+  same installed dedicated sender was enabled and history-readable in
+  personal session 1, but CreateToastNotifier in child session 2 failed
+  with HRESULT 0x803E0105 (notification platform unavailable). Both sessions
+  had running Windows notification user services. No fixture registration
+  or service changes were made. The child submission failed and the lease
+  was released. The underlying Windows cause remains unestablished.
+  Visual/action acceptance requires another suitable desktop or coordinated
+  user interaction; do not infer general RDP incompatibility.
 
 Do not infer a logon trigger from the task's latest exit code alone. A fresh
 cycle ID with UTC start/finish and a changed boot time establishes freshness,
