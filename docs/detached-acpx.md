@@ -375,3 +375,52 @@ watch output against native hook identities for distinct requests in an
 isolated session. Require an independent exclusivity/identity guarantee
 before enabling cross-source delivery suppression. No new correlation data
 is collected or persisted by this documentation change.
+
+### Live negative acceptance (OpenCode 1.19.6 / ACPX 0.23.0)
+
+Two isolated persistent requests with identical prompt text completed, with
+distinct ACPX request IDs and matching start/complete native hook pairs in
+one native session. Record-bound watch cursors were verified. Neither request
+exposed a live `user_message_chunk` identity. Upstream event.ts confirms that
+this emission is on the replay path; live text deltas are assistant-only.
+The opt-in version-pinned compatibility test preserves this negative result.
+To reproduce, set AGENT_NOTIFIER_OPENCODE_FIXTURE_EXE and
+AGENT_NOTIFIER_ACPX_FIXTURE_ENTRY to the installed trusted executable and
+ACPX dist/cli.js respectively, then run
+`python -m unittest discover -s tests -p test_opencode_live_fixture.py -k persistent -v`.
+No production handler is invoked; a temporary recorder substitutes for it.
+The test uses an isolated ACPX home and closes its named fixture session.
+
+An alternative investigation is to join a live ACP assistant message ID to
+its native assistant record's parentID via a supported, appropriately scoped
+native interface. This is not yet an attribution contract: access to the
+correct native instance, message role, parent session, exclusivity and replay
+behavior must all be verified. Until then no cross-source suppression changes.
+
+### Positive parent-identity acceptance
+
+The same isolated persistent fixture also passed exact parent resolution for
+both requests (65.595 seconds, OpenCode 1.19.6 / ACPX 0.23.0). Request-scoped
+`agent_message_chunk` identities were resolved against the fixture-only native
+CLI export. Assistant and parent roles, native session IDs, distinct parent
+IDs and independently recorded start/complete hook identities all matched.
+The watcher stream was explicitly closed; no ResourceWarning was reported.
+This establishes the sequential isolated mapping, not exclusive ownership
+under external concurrency, replay or recovery. The export reads synthetic
+transcripts in memory and is not an approved production monitoring mechanism.
+Production requires a supported scoped message lookup, validation of the
+native instance and a durable request-ownership contract. No suppression
+behavior changes are included.
+
+### Scoped native lookup acceptance
+
+The persistent fixture subsequently passed in 63.576 seconds with the
+full-session export removed. An independent test-only OpenCode plugin
+used its supplied client.session.message API to retrieve the individual
+assistant and parent records and validate their IDs, roles and session.
+Only session/assistant/parent identity triples left that observer; the SDK
+responses themselves can contain message content in memory. Both ACPX
+requests resolved to their independently captured native hook identities.
+The production adapter is unchanged. This verifies the scoped lookup
+mechanism, not exclusive request ownership, adversarial concurrency,
+replay handling or durable suppression. Those remain separate gates.
