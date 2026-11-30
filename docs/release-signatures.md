@@ -56,3 +56,22 @@ file, a different principal and a different namespace. A mutated synthetic
 artifact failed digest equality. The fixture removes its generated keys;
 no actual publisher key is used. It verifies the primitive contract, not a
 complete signed-distribution consumer, real key custody or public rollout.
+
+## Integrated archive verifier
+
+From an independently trusted source checkout, the optional strict mode is:
+
+    python scripts/verify_release_archive.py ARCHIVE --signed-checksums SHA256SUMS.txt --signature SHA256SUMS.txt.sig --allowed-signers TRUSTED_ALLOWED_SIGNERS --ssh-keygen ABSOLUTE_TRUSTED_EXECUTABLE --version VERSION --commit FULL_COMMIT
+
+The expected version and commit are mandatory, as is the absolute trusted
+OpenSSH executable path. The checksum file must contain exactly one lowercase
+SHA-256 entry, two spaces, the canonical AgentNotifier versioned Windows x64
+ZIP filename and one LF. No alternate filenames or extra lines are accepted.
+The verifier snapshots bounded checksum, signature and trusted signer inputs,
+checks the signature over those exact bytes, then uses the existing bounded
+archive verifier and checks the expected version. No extraction or execution
+of archive members occurs. The unsigned --sha256 interface is unchanged;
+signature errors never fall back to unsigned verification. Optional source
+comparison remains available. This does not defend against compromise of the
+trusted local executable, trust anchor or same-user environment, or guarantee
+freshness without an independently selected version and commit.
