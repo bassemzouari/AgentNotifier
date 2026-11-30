@@ -93,6 +93,21 @@ schema changes must be assessed separately. No automatic bootstrap replacement.
 
 ## Decommissioning
 
+A read-only decommissioning inventory is available from a trusted extracted
+distribution or source checkout:
+
+    python scripts/portable_install.py --root $runtime --home "$HOME" decommission-plan
+
+It refuses shared home/.agents and migrated legacy roots, verifies the active
+runtime and portable legal inventory, reports aggregate unresolved database
+state, checks known native configuration files for literal references, checks
+the dedicated sender registration and queries the known recovery task.
+Malformed/unavailable evidence is reported conservatively. The inventory
+does not scan all external references or pinned processes, acquire a
+quiescence lock, authorize removal, or change any configuration. A missing
+known-task query may also mean access denial. No raw config or prompt content
+is printed. Use the reported manual gates before any archival.
+
 Automatic destructive uninstallation is deliberately not provided. External
 hook references, active pinned processes, recovery tasks and per-user sender
 registrations may outlive the runtime. Roll back this installation's recorded

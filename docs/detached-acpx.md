@@ -314,3 +314,26 @@ Older already-running watchers remain pinned to their old runtime. The
 same Windows job compatibility and out-of-job broker limitations apply.
 Synthetic regression tests exercise stdout/EOF, nested jobs, and detached
 watcher survival after submitter exit followed by abrupt watcher death.
+
+
+## Persistent cross-source correlation evidence (ACPX 0.23.0)
+
+Inspection of the installed 0.23.0 distribution confirmed that its session
+serializer and reconciliation extract optional agentSessionId or sessionId
+from adapter response metadata. The ACP session ID, ACPX record ID, agent
+session ID and journal request ID are distinct concepts. The journal emits
+turn_started and turn_result with the active requestId and record-bound
+cursor; these markers do not expose an independently verified native hook
+turn ID. A previous real Claude probe also lacked agentSessionId.
+
+The configured native adapters use different identities: Claude session
+and hook sequencing, Copilot session and prompt timestamp, OpenCode
+session and message ID, Antigravity conversation and execution number.
+A matching session alone is insufficient to prove a matching turn, and
+an ACPX request ID is not a native turn ID. Exact queue-request and native
+stable-turn deduplication remain enforced independently. Do not infer
+cross-source identity from timestamps, cwd, session names, or the most
+recent request. The next cross-source change requires an adapter-specific
+verified request-to-turn identity contract; until then retain current
+legacy persistent-owner behavior and avoid suppressing legitimate events.
+Codex authentication and hook trust testing remains deferred.

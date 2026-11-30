@@ -7,6 +7,7 @@
 - Contain each recovery-owned passive worker subtree in a creation-time Windows Job Object; fail closed on launch incompatibility.
 - Resolve supported agent executables from explicit local PATH entries with read-only configured Windows PATH fallback and doctor source diagnostics.
 - Contain passive ACPX subprocesses launched by original detached and manual watchers, with anonymous-pipe streaming and nested job coverage.
+- Add a conservative read-only portable decommissioning inventory; refuse shared or migrated roots and preserve all state.
 
 ## 0.7.0-rc.1 (2026-11-29)
 
