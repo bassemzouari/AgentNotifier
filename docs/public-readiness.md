@@ -92,8 +92,14 @@ Python versions are not operationally accepted.
   metadata agreement, CI tests and portable ZIP build for the exact commit.
 - Required: accurately scoped compatibility and notification delivery claims.
 - Pending: Codex live acceptance (deferred), actual button click/banner,
-  logon/reboot recovery, arbitrary persistent-session cross-source correlation,
-  wider Windows and Python compatibility, safe installation decommissioning.
+  logon/reboot recovery, and wider Windows and Python compatibility.
+- Arbitrary persistent-session cross-source deduplication is unsupported:
+  the live competing-submission counterexample in PR #35 demonstrates that
+  request-scoped journal identities do not prove exclusive native ownership.
+- Reversible decommissioning now has guarded sender retirement, scheduler and
+  hook detachment, receipt-gated archive/restore, and a documented procedure.
+  Hosted registry/filesystem acceptance is not a complete live production
+  teardown; operator quiescence and manual review remain mandatory.
 - Pending: decide signing/provenance policy and distribution security; a hash
   from the same release account is not independent publisher authentication.
 - Pending: define supported versions, security reporting/contact and update
