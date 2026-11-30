@@ -6,6 +6,7 @@
 - Apply scheduled passive-observation backoff and maintain a bounded latest-cycle health record, with process-identity overlap protection.
 - Contain each recovery-owned passive worker subtree in a creation-time Windows Job Object; fail closed on launch incompatibility.
 - Resolve supported agent executables from explicit local PATH entries with read-only configured Windows PATH fallback and doctor source diagnostics.
+- Contain passive ACPX subprocesses launched by original detached and manual watchers, with anonymous-pipe streaming and nested job coverage.
 
 ## 0.7.0-rc.1 (2026-11-29)
 

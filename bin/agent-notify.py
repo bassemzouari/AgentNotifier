@@ -12,6 +12,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import msvcrt
 import re
 from pathlib import Path
 import sqlite3
@@ -705,56 +706,48 @@ def queue_watch(a):
         queue_save_ack(a.id,record,request,recovery=True)
     row=queue_claim(a.id)
     if row is None: return 0
-    p=None
     stop=threading.Event()
     try:
         cmd=acpx_queue_command(row["agent"],row["project"])
         cmd += [row["agent"],"sessions","watch","--name",row["session_name"]]
-        p=subprocess.Popen(cmd,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                           creationflags=subprocess.CREATE_NO_WINDOW,env=queue_environment(bool(row["enabled"])))
-        # Bounded reader: don't accumulate arbitrarily long or unbounded raw output.
-        inbox=thread_queue.Queue(maxsize=16)
-        def put(item):
-            while not stop.is_set():
-                try: inbox.put(item,timeout=.1); return
-                except thread_queue.Full: pass
-        def read():
+        with contained_process(cmd,env=queue_environment(bool(row["enabled"])),capture_stdout=True) as (_,stream):
             try:
-                while not stop.is_set():
-                    line=p.stdout.readline(4*1024*1024+1)
-                    if not line or len(line)>4*1024*1024: break
-                    put(line)
-            except OSError: pass
-            finally: put(None)
-        reader=threading.Thread(target=read,daemon=True)
-        reader.start()
-        deadline=time.monotonic()+a.watch_timeout
-        while time.monotonic()<deadline:
-            try: line=inbox.get(timeout=min(.5,max(.01,deadline-time.monotonic())))
-            except thread_queue.Empty: continue
-            if line is None: break
-            kind=queue_observation(json.loads(line),row["record_id"],row["request_id"])
-            if kind=="running":
-                with connection() as db:
-                    db.execute("UPDATE tasks SET state='running' WHERE id=? AND ended IS NULL",(a.id,))
-            elif kind=="outcome_unknown": break
-            elif kind:
-                event(a.id,kind)
-                return 0
-        queue_unknown(a.id)
-        return 2
+                # Bounded reader: don't accumulate arbitrarily long or unbounded raw output.
+                inbox=thread_queue.Queue(maxsize=16)
+                def put(item):
+                    while not stop.is_set():
+                        try: inbox.put(item,timeout=.1); return
+                        except thread_queue.Full: pass
+                def read():
+                    try:
+                        while not stop.is_set():
+                            line=stream.readline(4*1024*1024+1)
+                            if not line or len(line)>4*1024*1024: break
+                            put(line)
+                    except OSError: pass
+                    finally: put(None)
+                reader=threading.Thread(target=read,daemon=True)
+                reader.start()
+                deadline=time.monotonic()+a.watch_timeout
+                while time.monotonic()<deadline:
+                    try: line=inbox.get(timeout=min(.5,max(.01,deadline-time.monotonic())))
+                    except thread_queue.Empty: continue
+                    if line is None: break
+                    kind=queue_observation(json.loads(line),row["record_id"],row["request_id"])
+                    if kind=="running":
+                        with connection() as db:
+                            db.execute("UPDATE tasks SET state='running' WHERE id=? AND ended IS NULL",(a.id,))
+                    elif kind=="outcome_unknown": break
+                    elif kind:
+                        event(a.id,kind)
+                        return 0
+                queue_unknown(a.id)
+                return 2
+            finally:
+                stop.set()
     except (OSError,ValueError,TypeError,sqlite3.Error,KeyboardInterrupt):
         queue_unknown(a.id)
         return 2
-    finally:
-        stop.set()
-        if p is not None:
-            # Only terminate our passive watcher, never the queue owner or agent.
-            if p.poll() is None: p.terminate()
-            try: p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill(); p.wait(timeout=5)
-            if p.stdout: p.stdout.close()
 
 
 @contextmanager
@@ -951,11 +944,13 @@ K.CreateProcessW.argtypes = [W.LPCWSTR, W.LPWSTR, C.c_void_p, C.c_void_p, W.BOOL
 K.CreateProcessW.restype = W.BOOL
 
 
-def run_contained_watcher(cmd, *, env, timeout):
-    """Run only a recovery-owned observer subtree, with no inherited handles.
+@contextmanager
+def contained_process(cmd, *, env, capture_stdout=False):
+    """Own a passive process subtree; optionally stream stdout through a pipe.
 
-    Creation-time JOB_LIST avoids the launch/AssignProcessToJobObject gap.
-    No fallback to an uncontained process if job setup or creation fails.
+    JOB_LIST assigns containment at creation. The job handle is never
+    inheritable. Only the explicitly listed standard handles may be inherited.
+    No raw observer output is written to disk.
     """
     job=K.CreateJobObjectW(None,None)
     if not job:
@@ -963,17 +958,21 @@ def run_contained_watcher(cmd, *, env, timeout):
     attrs=None
     initialized=False
     pi=ProcessInformation()
+    read_fd=write_fd=None
+    null=None
+    stream=None
     try:
         limits=JobExtendedLimits()
-        limits.BasicLimitInformation.LimitFlags=0x2000  # KILL_ON_JOB_CLOSE, no breakaway
+        limits.BasicLimitInformation.LimitFlags=0x2000
         if not K.SetInformationJobObject(job,9,C.byref(limits),C.sizeof(limits)):
             raise C.WinError(C.get_last_error())
+        count=2 if capture_stdout else 1
         size=C.c_size_t()
-        K.InitializeProcThreadAttributeList(None,1,0,C.byref(size))
+        K.InitializeProcThreadAttributeList(None,count,0,C.byref(size))
         if not size.value:
             raise C.WinError(C.get_last_error())
         attrs=C.create_string_buffer(size.value)
-        if not K.InitializeProcThreadAttributeList(attrs,1,0,C.byref(size)):
+        if not K.InitializeProcThreadAttributeList(attrs,count,0,C.byref(size)):
             raise C.WinError(C.get_last_error())
         initialized=True
         jobs=(W.HANDLE*1)(job)
@@ -982,16 +981,55 @@ def run_contained_watcher(cmd, *, env, timeout):
         startup=StartupInfoEx()
         startup.StartupInfo.cb=C.sizeof(startup)
         startup.lpAttributeList=C.cast(attrs,C.c_void_p)
-        # Windows command-line quoting and a private Unicode environment.
+        if capture_stdout:
+            read_fd,write_fd=os.pipe()
+            null=open(os.devnull,"r+b",buffering=0)
+            os.set_inheritable(write_fd,True)
+            os.set_inheritable(null.fileno(),True)
+            write_handle=msvcrt.get_osfhandle(write_fd)
+            null_handle=msvcrt.get_osfhandle(null.fileno())
+            handles=(W.HANDLE*2)(write_handle,null_handle)
+            if not K.UpdateProcThreadAttribute(attrs,0,0x00020002,handles,C.sizeof(handles),None,None):
+                raise C.WinError(C.get_last_error())
+            startup.StartupInfo.dwFlags=0x100  # STARTF_USESTDHANDLES
+            startup.StartupInfo.hStdInput=null_handle
+            startup.StartupInfo.hStdOutput=write_handle
+            startup.StartupInfo.hStdError=null_handle
+            stream=os.fdopen(read_fd,"rb")
+            read_fd=None
         command=C.create_unicode_buffer(subprocess.list2cmdline(cmd))
         environment=C.create_unicode_buffer(chr(0).join(
             k+"="+v for k,v in sorted(env.items(),key=lambda kv:kv[0].upper()))+chr(0))
         flags=subprocess.CREATE_NO_WINDOW|0x00080000|0x00000400
-        # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT.
-        # No inherited handles and no console; the worker has no output contract.
-        if not K.CreateProcessW(cmd[0],command,None,None,False,flags,environment,
+        if not K.CreateProcessW(cmd[0],command,None,None,capture_stdout,flags,environment,
                                 None,C.byref(startup),C.byref(pi)):
             raise C.WinError(C.get_last_error())
+        # Drop the parent's writer immediately so child exit produces EOF.
+        if write_fd is not None:
+            os.close(write_fd);write_fd=None
+        if null is not None:
+            null.close();null=None
+        yield pi,stream
+    finally:
+        if initialized:
+            K.DeleteProcThreadAttributeList(attrs)
+        # Kill all job members before closing the reader; a blocked reader
+        # thread can then observe EOF, even if a descendant held the pipe.
+        K.CloseHandle(job)
+        if pi.hThread:
+            K.CloseHandle(pi.hThread)
+        if pi.hProcess:
+            K.WaitForSingleObject(pi.hProcess,5000)
+            K.CloseHandle(pi.hProcess)
+        if write_fd is not None:os.close(write_fd)
+        if read_fd is not None:os.close(read_fd)
+        if null is not None:null.close()
+        if stream is not None:stream.close()
+
+
+def run_contained_watcher(cmd, *, env, timeout):
+    """Wait for a recovery-owned observer; no inherited standard handles."""
+    with contained_process(cmd,env=env) as (pi,_):
         deadline=time.monotonic()+timeout
         while True:
             remaining=deadline-time.monotonic()
@@ -1006,16 +1044,6 @@ def run_contained_watcher(cmd, *, env, timeout):
         if not K.GetExitCodeProcess(pi.hProcess,C.byref(code)):
             raise C.WinError(C.get_last_error())
         return subprocess.CompletedProcess(cmd,code.value)
-    finally:
-        # Closing the job terminates only its members, including descendants
-        # still alive after the root exits. Never enumerate/kill by PID.
-        if initialized:
-            K.DeleteProcThreadAttributeList(attrs)
-        K.CloseHandle(job)
-        if pi.hThread:
-            K.CloseHandle(pi.hThread)
-        if pi.hProcess:
-            K.CloseHandle(pi.hProcess)
 
 
 def apply_queue_recovery(plan,watch_timeout,parallel):
