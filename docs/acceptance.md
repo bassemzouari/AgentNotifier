@@ -169,3 +169,11 @@ hosted environment fails. CI results must be inspected for actual execution,
 not just a successful skipped test. This does not exercise the user's live
 sender, Windows notification history/UI, custom ACL variants or SACL auditing.
 The previously declined workstation mutation is not retried.
+
+First hosted attempt (`fdb7bfb`): all six jobs reached the new test but
+failed at the initial PowerShell Get-Acl query, before retirement. The
+fixture registration and exact value read had succeeded. Replace the
+provider subprocess with native RegGetKeySecurity using READ_CONTROL and
+owner/group/DACL information; compare the self-relative descriptor bytes.
+The exact provider error was not retained by the initial test. New CI
+must establish the actual acceptance result; no production test is implied.

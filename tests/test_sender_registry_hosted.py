@@ -1,7 +1,8 @@
 """Real registry acceptance on disposable GitHub-hosted Windows runners only."""
+import ctypes as C
+from ctypes import wintypes as W
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -34,12 +35,26 @@ class HostedSenderRegistryTests(unittest.TestCase):
         production = sender.registry_values()
 
         def acl():
-            command = "(Get-Acl -LiteralPath 'Registry::HKEY_CURRENT_USER\\" + key_path + "').Sddl"
-            return subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                 "$ErrorActionPreference = 'Stop'; " + command],
-                capture_output=True, text=True, check=True, timeout=15,
-            ).stdout.strip()
+            # Read the native self-relative owner/group/DACL descriptor from
+            # the same HKCU view as the mutation, without a provider subprocess.
+            get_security = C.WinDLL("advapi32").RegGetKeySecurity
+            get_security.argtypes = [
+                W.HKEY, W.DWORD, C.c_void_p, C.POINTER(W.DWORD),
+            ]
+            get_security.restype = W.LONG
+            owner_group_dacl = 0x7
+            read_control = 0x20000
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0,
+                                read_control) as key:
+                size = W.DWORD()
+                status = get_security(int(key), owner_group_dacl, None, C.byref(size))
+                if status != 122:  # ERROR_INSUFFICIENT_BUFFER
+                    raise C.WinError(status)
+                descriptor = C.create_string_buffer(size.value)
+                status = get_security(int(key), owner_group_dacl, descriptor, C.byref(size))
+                if status:
+                    raise C.WinError(status)
+                return descriptor.raw[:size.value]
 
         with tempfile.TemporaryDirectory(prefix="notifier-hosted-") as directory:
             base = Path(directory)
