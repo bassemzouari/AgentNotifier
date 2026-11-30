@@ -28,6 +28,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.send_error(404)
             return
         self.server.calls += 1
+        if getattr(self.server,"competing",False):
+            deadline=time.monotonic()+15
+            while not (self.server.root/"competitor-started").exists():
+                if time.monotonic()>=deadline:
+                    self.server.gate_timeout=True
+                    break
+                time.sleep(0.05)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -47,7 +54,11 @@ class LiveOpenCodeFixture(unittest.TestCase):
     def test_persistent_correlation_boundary(self):
         self.run_fixture(persistent=True)
 
-    def run_fixture(self, persistent):
+    @unittest.skipUnless(ACPX, "Explicit isolated ACPX entry required")
+    def test_competing_native_submission(self):
+        self.run_fixture(persistent=True, competing=True)
+
+    def run_fixture(self, persistent, competing=False):
         with tempfile.TemporaryDirectory(prefix="notifier-opencode-live-") as directory:
             root = Path(directory)
             env = {k:v for k,v in os.environ.items() if k.upper() in {
@@ -124,8 +135,35 @@ class LiveOpenCodeFixture(unittest.TestCase):
   }};
 };
 """,encoding="utf-8")
+            if competing:
+                (plugins/"competing-probe.js").write_text(
+                    "import {writeFileSync} from 'node:fs';\n"
+                    "const root = " + json.dumps(str(root)) + ";\n"
+                    """export const CompetingProbe = async ({directory,client}) => {
+  let original;
+  return {'chat.message': async (input,output) => {
+    const sid=input.sessionID, mid=output?.message?.id || input.messageID;
+    if (!sid || !mid) return;
+    if (original === undefined) {
+      original=mid;
+      setTimeout(async () => {
+        try {
+          const r=await client.session.promptAsync({path:{id:sid},query:{directory},
+            body:{model:{providerID:'fixture',modelID:'fixture'},
+                  parts:[{type:'text',text:'Return FIXTURE_OK'}]}});
+          if (r.error) writeFileSync(root+'/competitor-error','native submission rejected');
+        } catch { writeFileSync(root+'/competitor-error','native submission failed'); }
+      },300);
+    } else if (mid!==original) {
+      writeFileSync(root+'/competitor-started',JSON.stringify({session:sid,parent:mid,original}));
+    }
+  }};
+};""",encoding="utf-8")
             with http.server.ThreadingHTTPServer(("127.0.0.1",0),Provider) as server:
                 server.calls = 0
+                server.competing=competing
+                server.root=root
+                server.gate_timeout=False
                 worker = threading.Thread(target=server.serve_forever,daemon=True)
                 worker.start()
                 try:
@@ -138,7 +176,7 @@ class LiveOpenCodeFixture(unittest.TestCase):
                     env.update({"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":"a"*32})
                     if persistent:
                         self.assertEqual(run("--version").stdout.strip(),"1.19.6")
-                        self.persistent_probe(root, project, env, server)
+                        self.persistent_probe(root, project, env, server, competing=competing)
                         return
                     try:
                         result = run("run","--print-logs","--log-level","DEBUG","--model","fixture/fixture","--format","json","Return FIXTURE_OK")
@@ -163,7 +201,7 @@ class LiveOpenCodeFixture(unittest.TestCase):
                     server.shutdown()
                     worker.join(timeout=5)
 
-    def persistent_probe(self, root, project, env, server):
+    def persistent_probe(self, root, project, env, server, competing=False):
         node = shutil.which("node.exe")
         self.assertTrue(node)
         options = dict(cwd=project, env=env, stdin=subprocess.DEVNULL,
@@ -202,7 +240,7 @@ class LiveOpenCodeFixture(unittest.TestCase):
             created = True
             record = next(x["acpxRecordId"] for x in new if x.get("acpxRecordId"))
             requests = []
-            for i in range(2):
+            for i in range(1 if competing else 2):
                 prompt = root/f"prompt-{i}.txt"
                 prompt.write_text("Return FIXTURE_OK",encoding="utf-8")
                 result = invoke("prompt","--session",name,"--expect-record",record,
@@ -210,7 +248,7 @@ class LiveOpenCodeFixture(unittest.TestCase):
                 ack = next(x for x in result if x.get("action")=="prompt_queued")
                 self.assertEqual(ack["acpxRecordId"],record)
                 requests.append(ack["requestId"])
-            self.assertEqual(len(set(requests)),2)
+            self.assertEqual(len(set(requests)),1 if competing else 2)
             watch = subprocess.Popen([*common,"sessions","watch","--name",name],
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options)
             pending = queue.Queue()
@@ -225,7 +263,7 @@ class LiveOpenCodeFixture(unittest.TestCase):
             assistants = {request:set() for request in requests}
             deadline = time.monotonic()+150
             try:
-                while len(results)<2:
+                while len(results)<len(requests):
                     remaining = deadline-time.monotonic()
                     self.assertGreater(remaining,0,"Watch timeout")
                     try:
@@ -264,7 +302,13 @@ class LiveOpenCodeFixture(unittest.TestCase):
             starts=[(v["session_id"],v["turn_id"]) for a,v in records if a[-1]=="start"]
             completes=[(v["session_id"],v["turn_id"]) for a,v in records if a[-1]=="complete"]
             self.assertEqual(len(starts),2)
-            self.assertEqual(starts,completes)
+            if competing:
+                self.assertFalse(server.gate_timeout,"Competing submission did not reach hook before provider release")
+                injected=json.loads((root/"competitor-started").read_text(encoding="utf-8"))
+                self.assertEqual(starts,[(injected["session"],injected["original"]),
+                                         (injected["session"],injected["parent"])])
+            else:
+                self.assertEqual(starts,completes)
             self.assertEqual(len({sid for sid,_ in starts}),1)
             self.assertEqual(len(set(starts)),2)
             # Version-pinned negative acceptance: live ACP turns do not emit
@@ -273,7 +317,7 @@ class LiveOpenCodeFixture(unittest.TestCase):
             # treating a journal interval as proof of native ownership.
             self.assertEqual(ids,{request:set() for request in requests},
                              "Native user identity evidence changed; review correlation contract")
-            print("Two persistent requests completed; native user IDs absent from live ACP watch")
+            print(f"{len(requests)} persistent requests completed; native user IDs absent from live ACP watch")
             # Only identity triples leave the fixture plugin; no transcript export.
             sid = starts[0][0]
             required = set().union(*assistants.values())
@@ -298,10 +342,18 @@ class LiveOpenCodeFixture(unittest.TestCase):
                     self.assertEqual(key[0],sid)
                     self.assertEqual(len(triples[key]),1)
                     resolved.add((sid,next(iter(triples[key]))))
-                self.assertEqual(len(resolved),1)
+                if not competing:
+                    self.assertEqual(len(resolved),1)
                 parents[request] = resolved
-            self.assertEqual(parents,{r:{identity} for r,identity in zip(requests,starts)})
-            print("Two request-scoped assistant IDs resolve through native SDK message lookup")
+            if competing:
+                observed=parents[requests[0]]
+                self.assertTrue(observed.issubset(set(starts)))
+                print("Competing native submission verified; ACPX journal parent count:",len(observed))
+                print("Journal includes independently submitted native parent:",starts[1] in observed)
+                self.assertEqual(observed,set(starts),"Expected both native parents in one ACPX request interval")
+            else:
+                self.assertEqual(parents,{r:{identity} for r,identity in zip(requests,starts)})
+                print("Two request-scoped assistant IDs resolve through native SDK message lookup")
         finally:
             if created:
                 invoke("sessions","close",name)
