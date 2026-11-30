@@ -2,6 +2,10 @@
 import http.server
 import json
 import os
+import base64
+import queue
+import shutil
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = os.environ.get("AGENT_NOTIFIER_OPENCODE_FIXTURE_EXE")
+ACPX = os.environ.get("AGENT_NOTIFIER_ACPX_FIXTURE_ENTRY")
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -36,6 +41,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
 @unittest.skipUnless(EXE, "Explicit isolated OpenCode binary required")
 class LiveOpenCodeFixture(unittest.TestCase):
     def test_actual_plugin_lifecycle(self):
+        self.run_fixture(persistent=False)
+
+    @unittest.skipUnless(ACPX, "Explicit isolated ACPX entry required")
+    def test_persistent_correlation_boundary(self):
+        self.run_fixture(persistent=True)
+
+    def run_fixture(self, persistent):
         with tempfile.TemporaryDirectory(prefix="notifier-opencode-live-") as directory:
             root = Path(directory)
             env = {k:v for k,v in os.environ.items() if k.upper() in {
@@ -93,6 +105,10 @@ class LiveOpenCodeFixture(unittest.TestCase):
                                 "models":{"fixture":{"name":"Fixture","tool_call":False,"limit":{"context":32768,"output":1024}}}}}}
                     (cfg/"opencode.json").write_text(json.dumps(config),encoding="utf-8")
                     env.update({"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":"a"*32})
+                    if persistent:
+                        self.assertEqual(run("--version").stdout.strip(),"1.19.6")
+                        self.persistent_probe(root, project, env, server)
+                        return
                     try:
                         result = run("run","--print-logs","--log-level","DEBUG","--model","fixture/fixture","--format","json","Return FIXTURE_OK")
                     except subprocess.TimeoutExpired as exc:
@@ -115,6 +131,118 @@ class LiveOpenCodeFixture(unittest.TestCase):
                 finally:
                     server.shutdown()
                     worker.join(timeout=5)
+
+    def persistent_probe(self, root, project, env, server):
+        node = shutil.which("node.exe")
+        self.assertTrue(node)
+        options = dict(cwd=project, env=env, stdin=subprocess.DEVNULL,
+                       text=True, encoding="utf-8", errors="replace",
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+        version = subprocess.run([node,ACPX,"--version"],capture_output=True,
+                                 timeout=10, **options)
+        self.assertEqual(version.returncode,0)
+        self.assertEqual(version.stdout.strip(),"0.23.0")
+        home = subprocess.run([node, "-p", "require('node:os').homedir()"],
+                              capture_output=True, timeout=10, **options)
+        self.assertEqual(home.returncode, 0)
+        self.assertEqual(Path(home.stdout.strip()), root/"home")
+        config = root/"home/.acpx"
+        config.mkdir()
+        (config/"config.json").write_text(json.dumps({
+            "agents":{"opencode":{"argv":[EXE,"acp"]}},
+            "defaultPermissions":"deny-all","authPolicy":"skip"
+        }), encoding="utf-8")
+        mcp = root/"mcp.json"
+        mcp.write_text('{"mcpServers":[]}', encoding="utf-8")
+        common = [node,ACPX,"--cwd",str(project),"--auth-policy","skip",
+                  "--deny-all","--no-fs","--no-terminal","--mcp-config",str(mcp),
+                  "--ttl","60","--timeout","120","--format","json",
+                  "--json-strict","--suppress-reads","opencode"]
+        def invoke(*args):
+            result = subprocess.run([*common,*args], capture_output=True,
+                                    timeout=140, **options)
+            self.assertEqual(result.returncode,0,
+                             f"ACPX {args[0]} exit {result.returncode}: {result.stdout[-2000:]} {result.stderr[-2000:]}")
+            return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        name = "notifier-fixture"
+        created = False
+        try:
+            new = invoke("sessions","new","--name",name)
+            created = True
+            record = next(x["acpxRecordId"] for x in new if x.get("acpxRecordId"))
+            requests = []
+            for i in range(2):
+                prompt = root/f"prompt-{i}.txt"
+                prompt.write_text("Return FIXTURE_OK",encoding="utf-8")
+                result = invoke("prompt","--session",name,"--expect-record",record,
+                                "--no-wait","--file",str(prompt))
+                ack = next(x for x in result if x.get("action")=="prompt_queued")
+                self.assertEqual(ack["acpxRecordId"],record)
+                requests.append(ack["requestId"])
+            self.assertEqual(len(set(requests)),2)
+            watch = subprocess.Popen([*common,"sessions","watch","--name",name],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options)
+            pending = queue.Queue()
+            def read():
+                for line in watch.stdout:
+                    pending.put(line)
+                pending.put(None)
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            results = {}
+            ids = {request:set() for request in requests}
+            deadline = time.monotonic()+150
+            try:
+                while len(results)<2:
+                    remaining = deadline-time.monotonic()
+                    self.assertGreater(remaining,0,"Watch timeout")
+                    try:
+                        line = pending.get(timeout=remaining)
+                    except queue.Empty:
+                        self.fail("Watch timeout")
+                    self.assertIsNotNone(line,"Watch ended before both results")
+                    event = json.loads(line)
+                    req = event.get("requestId")
+                    if req not in ids:
+                        continue
+                    cursor = event["cursor"]
+                    decoded = json.loads(base64.urlsafe_b64decode(cursor+"="*((-len(cursor))%4)))
+                    self.assertEqual(decoded[0],record)
+                    if event["type"]=="message":
+                        message=event.get("message",{})
+                        params=message.get("params",{})
+                        update=params.get("update",{})
+                        if message.get("method")=="session/update" and update.get("sessionUpdate")=="user_message_chunk":
+                            ids[req].add((params.get("sessionId"),update.get("messageId")))
+                    elif event["type"]=="turn_result":
+                        results[req]=event["result"]["status"]
+            finally:
+                if watch.poll() is None:
+                    watch.terminate()
+                watch.wait(timeout=10)
+                reader.join(timeout=10)
+                watch.stdout.close()
+            self.assertEqual(results,{request:"completed" for request in requests})
+            self.assertGreaterEqual(server.calls,2)
+            events=root/"events.jsonl"
+            self.assertTrue(events.exists(),"No native hook evidence")
+            records=[json.loads(line) for line in events.read_text(encoding="utf-8").splitlines()]
+            starts=[(v["session_id"],v["turn_id"]) for a,v in records if a[-1]=="start"]
+            completes=[(v["session_id"],v["turn_id"]) for a,v in records if a[-1]=="complete"]
+            self.assertEqual(len(starts),2)
+            self.assertEqual(starts,completes)
+            self.assertEqual(len({sid for sid,_ in starts}),1)
+            self.assertEqual(len(set(starts)),2)
+            # Version-pinned negative acceptance: live ACP turns do not emit
+            # user_message_chunk; the upstream implementation uses it for replay.
+            # If a future version exposes it, re-evaluate rather than silently
+            # treating a journal interval as proof of native ownership.
+            self.assertEqual(ids,{request:set() for request in requests},
+                             "Native user identity evidence changed; review correlation contract")
+            print("Two persistent requests completed; native user IDs absent from live ACP watch")
+        finally:
+            if created:
+                invoke("sessions","close",name)
 
 
 if __name__ == "__main__":
