@@ -361,3 +361,17 @@ or more requests in one session, competing native events, interruption and
 recovery; preserve existing notification and mute semantics; and retain only
 necessary correlation metadata. Do not patch installed upstream packages or
 infer identities from message content, time, cwd or ordering.
+
+A further supported observation path exists: OpenCode v1.19.6
+`packages/opencode/src/acp/event.ts` emits `user_message_chunk` session
+updates containing the backing user message ID. ACPX 0.23.0 journal readers
+attach the currently active request ID and record-bound cursor to protocol
+messages. The JSON watch renderer retains these updates (read suppression
+only sanitizes read/tool payloads). This is a candidate correlation signal,
+not proof of exclusive request attribution: journal request labels reflect
+writer lifecycle, and replay, delayed messages, or another client may expose
+an older or unrelated user message within a request interval. Validate actual
+watch output against native hook identities for distinct requests in an
+isolated session. Require an independent exclusivity/identity guarantee
+before enabling cross-source delivery suppression. No new correlation data
+is collected or persisted by this documentation change.
