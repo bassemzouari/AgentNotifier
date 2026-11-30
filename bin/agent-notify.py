@@ -830,18 +830,149 @@ def queue_recover(a):
     emit({"mode":"apply","tasks":plan,"results":results})
     return 0 if queue_recovery_settled(results) else 2
 
+# Win32 creation-time containment for recovery-owned passive processes.
+# The job is unnamed, non-inheritable, and never includes the supervisor.
+class JobBasicLimits(C.Structure):
+    _fields_ = [("PerProcessUserTimeLimit", C.c_int64),
+                ("PerJobUserTimeLimit", C.c_int64),
+                ("LimitFlags", W.DWORD),
+                ("MinimumWorkingSetSize", C.c_size_t),
+                ("MaximumWorkingSetSize", C.c_size_t),
+                ("ActiveProcessLimit", W.DWORD),
+                ("Affinity", C.c_size_t),
+                ("PriorityClass", W.DWORD),
+                ("SchedulingClass", W.DWORD)]
+
+
+class JobIoCounters(C.Structure):
+    _fields_ = [(name, C.c_uint64) for name in (
+        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+
+class JobExtendedLimits(C.Structure):
+    _fields_ = [("BasicLimitInformation", JobBasicLimits),
+                ("IoInfo", JobIoCounters),
+                ("ProcessMemoryLimit", C.c_size_t),
+                ("JobMemoryLimit", C.c_size_t),
+                ("PeakProcessMemoryUsed", C.c_size_t),
+                ("PeakJobMemoryUsed", C.c_size_t)]
+
+
+class StartupInfo(C.Structure):
+    _fields_ = [("cb", W.DWORD), ("lpReserved", W.LPWSTR),
+                ("lpDesktop", W.LPWSTR), ("lpTitle", W.LPWSTR),
+                ("dwX", W.DWORD), ("dwY", W.DWORD), ("dwXSize", W.DWORD),
+                ("dwYSize", W.DWORD), ("dwXCountChars", W.DWORD),
+                ("dwYCountChars", W.DWORD), ("dwFillAttribute", W.DWORD),
+                ("dwFlags", W.DWORD), ("wShowWindow", W.WORD),
+                ("cbReserved2", W.WORD), ("lpReserved2", C.c_void_p),
+                ("hStdInput", W.HANDLE), ("hStdOutput", W.HANDLE),
+                ("hStdError", W.HANDLE)]
+
+
+class StartupInfoEx(C.Structure):
+    _fields_ = [("StartupInfo", StartupInfo), ("lpAttributeList", C.c_void_p)]
+
+
+class ProcessInformation(C.Structure):
+    _fields_ = [("hProcess", W.HANDLE), ("hThread", W.HANDLE),
+                ("dwProcessId", W.DWORD), ("dwThreadId", W.DWORD)]
+
+
+K.CreateJobObjectW.argtypes = [C.c_void_p, W.LPCWSTR]
+K.CreateJobObjectW.restype = W.HANDLE
+K.SetInformationJobObject.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD]
+K.SetInformationJobObject.restype = W.BOOL
+K.InitializeProcThreadAttributeList.argtypes = [C.c_void_p, W.DWORD, W.DWORD,
+                                                C.POINTER(C.c_size_t)]
+K.InitializeProcThreadAttributeList.restype = W.BOOL
+K.UpdateProcThreadAttribute.argtypes = [C.c_void_p, W.DWORD, C.c_size_t,
+                                      C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p]
+K.UpdateProcThreadAttribute.restype = W.BOOL
+K.DeleteProcThreadAttributeList.argtypes = [C.c_void_p]
+K.DeleteProcThreadAttributeList.restype = None
+K.CreateProcessW.argtypes = [W.LPCWSTR, W.LPWSTR, C.c_void_p, C.c_void_p, W.BOOL,
+                             W.DWORD, C.c_void_p, W.LPCWSTR,
+                             C.POINTER(StartupInfoEx), C.POINTER(ProcessInformation)]
+K.CreateProcessW.restype = W.BOOL
+
+
+def run_contained_watcher(cmd, *, env, timeout):
+    """Run only a recovery-owned observer subtree, with no inherited handles.
+
+    Creation-time JOB_LIST avoids the launch/AssignProcessToJobObject gap.
+    No fallback to an uncontained process if job setup or creation fails.
+    """
+    job=K.CreateJobObjectW(None,None)
+    if not job:
+        raise C.WinError(C.get_last_error())
+    attrs=None
+    initialized=False
+    pi=ProcessInformation()
+    try:
+        limits=JobExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags=0x2000  # KILL_ON_JOB_CLOSE, no breakaway
+        if not K.SetInformationJobObject(job,9,C.byref(limits),C.sizeof(limits)):
+            raise C.WinError(C.get_last_error())
+        size=C.c_size_t()
+        K.InitializeProcThreadAttributeList(None,1,0,C.byref(size))
+        if not size.value:
+            raise C.WinError(C.get_last_error())
+        attrs=C.create_string_buffer(size.value)
+        if not K.InitializeProcThreadAttributeList(attrs,1,0,C.byref(size)):
+            raise C.WinError(C.get_last_error())
+        initialized=True
+        jobs=(W.HANDLE*1)(job)
+        if not K.UpdateProcThreadAttribute(attrs,0,0x0002000D,jobs,C.sizeof(jobs),None,None):
+            raise C.WinError(C.get_last_error())
+        startup=StartupInfoEx()
+        startup.StartupInfo.cb=C.sizeof(startup)
+        startup.lpAttributeList=C.cast(attrs,C.c_void_p)
+        # Windows command-line quoting and a private Unicode environment.
+        command=C.create_unicode_buffer(subprocess.list2cmdline(cmd))
+        environment=C.create_unicode_buffer(chr(0).join(
+            k+"="+v for k,v in sorted(env.items(),key=lambda kv:kv[0].upper()))+chr(0))
+        flags=subprocess.CREATE_NO_WINDOW|0x00080000|0x00000400
+        # EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT.
+        # No inherited handles and no console; the worker has no output contract.
+        if not K.CreateProcessW(cmd[0],command,None,None,False,flags,environment,
+                                None,C.byref(startup),C.byref(pi)):
+            raise C.WinError(C.get_last_error())
+        deadline=time.monotonic()+timeout
+        while True:
+            remaining=deadline-time.monotonic()
+            if remaining<=0:
+                raise subprocess.TimeoutExpired(cmd,timeout)
+            result=K.WaitForSingleObject(pi.hProcess,min(500,max(1,int(remaining*1000))))
+            if result==0:
+                break
+            if result!=258:
+                raise C.WinError(C.get_last_error())
+        code=W.DWORD()
+        if not K.GetExitCodeProcess(pi.hProcess,C.byref(code)):
+            raise C.WinError(C.get_last_error())
+        return subprocess.CompletedProcess(cmd,code.value)
+    finally:
+        # Closing the job terminates only its members, including descendants
+        # still alive after the root exits. Never enumerate/kill by PID.
+        if initialized:
+            K.DeleteProcThreadAttributeList(attrs)
+        K.CloseHandle(job)
+        if pi.hThread:
+            K.CloseHandle(pi.hThread)
+        if pi.hProcess:
+            K.CloseHandle(pi.hProcess)
+
+
 def apply_queue_recovery(plan,watch_timeout,parallel):
     # Only queue-watch; ownership is arbitrated by queue_claim.
     def observe(item):
         tid=item["task_id"]
         try:
-            child=subprocess.run([sys.executable,"-B",str(Path(__file__).resolve()),
-                                  "queue-watch",tid,"--watch-timeout",str(watch_timeout)],
-                                 stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL,
-                                 env=queue_environment(True),
-                                 creationflags=subprocess.CREATE_NO_WINDOW,
-                                 timeout=watch_timeout+90)
+            child=run_contained_watcher([sys.executable,"-B",str(Path(__file__).resolve()),
+                                        "queue-watch",tid,"--watch-timeout",str(watch_timeout)],
+                                       env=queue_environment(True),timeout=watch_timeout+90)
             result=child.returncode
         except (OSError,subprocess.TimeoutExpired):
             result=None

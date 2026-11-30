@@ -240,7 +240,7 @@ class QueueTests(unittest.TestCase):
             chosen.append(args[0][4])
             return subprocess.CompletedProcess([],1)
         args=argparse.Namespace(apply=True,limit=1,parallel=1,watch_timeout=5)
-        with patch.object(m.subprocess,"run",side_effect=watcher),patch.object(m,"emit"):
+        with patch.object(m,"run_contained_watcher",side_effect=watcher),patch.object(m,"emit"):
             for i in range(4):
                 self.assertEqual(m.queue_recover(args),2)
         self.assertEqual(chosen,[first,*others,first])
@@ -252,7 +252,7 @@ class QueueTests(unittest.TestCase):
     def test_scheduled_backoff_and_manual_override(self):
         tid=self.task()
         a=argparse.Namespace(apply=True,limit=1,parallel=1,watch_timeout=5)
-        with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],1)) as run, patch.object(m,"emit"):
+        with patch.object(m,"run_contained_watcher",return_value=subprocess.CompletedProcess([],1)) as run, patch.object(m,"emit"):
             self.assertEqual(m.recovery_cycle(a),2)
             self.assertEqual(m.recovery_cycle(a),0)
             self.assertEqual(run.call_count,1)
@@ -369,7 +369,7 @@ class QueueTests(unittest.TestCase):
         tid=self.task()
         a=argparse.Namespace(apply=True,limit=10,parallel=2,watch_timeout=5)
         output=[]
-        with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],0)) as run, patch.object(m,"emit",side_effect=output.append):
+        with patch.object(m,"run_contained_watcher",return_value=subprocess.CompletedProcess([],0)) as run, patch.object(m,"emit",side_effect=output.append):
             self.assertEqual(m.queue_recover(a),2)
         self.assertEqual(run.call_count,1)
         self.assertEqual(run.call_args.args[0][3:],["queue-watch",tid,"--watch-timeout","5"])
@@ -383,7 +383,7 @@ class QueueTests(unittest.TestCase):
             m.event(tid,"turn_completed")
             return subprocess.CompletedProcess([],1)
         output=[]
-        with patch.object(m.subprocess,"run",side_effect=fail_after_terminal), patch.object(m,"emit",side_effect=output.append):
+        with patch.object(m,"run_contained_watcher",side_effect=fail_after_terminal), patch.object(m,"emit",side_effect=output.append):
             self.assertEqual(m.queue_recover(a),2)
         self.assertTrue(output[0]["results"][0]["ended"])
         self.assertEqual(output[0]["results"][0]["watcher_exit"],1)
@@ -397,7 +397,7 @@ class QueueTests(unittest.TestCase):
                 db.execute("UPDATE events SET delivery='claimed' WHERE task_id=?",(tid,))
             return subprocess.CompletedProcess([],0)
         output=[]
-        with patch.object(m.subprocess,"run",side_effect=claimed_after_terminal), patch.object(m,"emit",side_effect=output.append):
+        with patch.object(m,"run_contained_watcher",side_effect=claimed_after_terminal), patch.object(m,"emit",side_effect=output.append):
             self.assertEqual(m.queue_recover(a),2)
         self.assertTrue(output[0]["results"][0]["delivery_pending_or_unknown"])
 
@@ -465,7 +465,7 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(args[0][3:],["queue-watch",tid,"--watch-timeout","5"])
             m.event(tid,"turn_completed")
             return subprocess.CompletedProcess([],0)
-        with patch.object(m.subprocess,"run",side_effect=watcher) as run,patch.object(m,"emit",side_effect=output.append):
+        with patch.object(m,"run_contained_watcher",side_effect=watcher) as run,patch.object(m,"emit",side_effect=output.append):
             self.assertEqual(m.recovery_cycle(argparse.Namespace(apply=True,limit=2,parallel=2,watch_timeout=5)),0)
         self.assertEqual(run.call_count,1)
         self.assertTrue(output[0]["queued_results"][0]["ended"])
