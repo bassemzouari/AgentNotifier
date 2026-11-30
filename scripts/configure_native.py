@@ -363,13 +363,151 @@ def rollback(home: Path, identifier: str):
     return {"rolled_back": identifier}
 
 
+def _same_json(a,b):
+    # Unlike Python equality, distinguish booleans from numbers.
+    return json.dumps(a,sort_keys=True,ensure_ascii=False)==json.dumps(b,sort_keys=True,ensure_ascii=False)
+
+
+def _recorded_install(home,identifier,agent,runtime,python):
+    if not isinstance(identifier,str) or not re.fullmatch("[a-f0-9]{32}",identifier):
+        raise Conflict("Invalid transaction identifier")
+    if agent not in ("claude","codex","antigravity"):
+        raise Conflict("Selective detachment supports shared JSON hooks only; use exact rollback for dedicated files")
+    manifest=decode(read(safe_path(home,f"{BACKUPS}/{identifier}/manifest.json")))
+    if manifest.get("version")!=1 or not isinstance(manifest.get("changes"),list):
+        raise Conflict("Invalid installation manifest")
+    entries=manifest["changes"]
+    seen=set()
+    for entry in entries:
+        if (not isinstance(entry,dict) or set(entry)!={"agent","before","after"}
+                or not isinstance(entry["agent"],str) or entry["agent"] not in INVENTORY
+                or entry["agent"] in seen):
+            raise Conflict("Invalid installation entry")
+        seen.add(entry["agent"])
+        for name in ("before","after"):
+            value=entry[name]
+            if name=="before" and value is None:continue
+            if not isinstance(value,str) or not re.fullmatch("[a-f0-9]{64}",value):
+                raise Conflict("Invalid recorded checksum")
+    matches=[e for e in entries if e["agent"]==agent]
+    if len(matches)!=1:
+        raise Conflict("Transaction did not install the selected adapter")
+    entry=matches[0]
+    before=None if entry["before"] is None else read(safe_path(home,f"{BACKUPS}/{identifier}/{agent}.before"))
+    if checksum(before)!=entry["before"]:
+        raise Conflict("Backup checksum mismatch")
+    installed=desired(agent,before,runtime,python)
+    if checksum(installed)!=entry["after"] or checksum(before)==entry["after"]:
+        raise Conflict("Cannot reproduce recorded installation with this runtime and interpreter")
+    return before,installed
+
+
+def _detachment_change(home,identifier,agent,runtime,python):
+    before,installed=_recorded_install(home,identifier,agent,runtime,python)
+    path=safe_path(home,relative(agent))
+    current=read(path)
+    if current is None:
+        raise Conflict("Selected configuration absent; inspect existing detachment")
+    original,added,live=decode(before),decode(installed),decode(current)
+    if agent=="antigravity":
+        group="local-agent-notifications"
+        if group in original or group not in added or group not in live or not _same_json(live[group],added[group]):
+            raise Conflict("Owned notification group is missing, changed, or ambiguous")
+        del live[group]
+    else:
+        original_hooks=original.get("hooks",{})
+        installed_hooks=added.get("hooks",{})
+        live_hooks=live.get("hooks")
+        if not isinstance(live_hooks,dict):
+            raise Conflict("Current hooks structure changed")
+        removed=0
+        for event in INVENTORY[agent]["events"]:
+            old_entries=original_hooks.get(event,[])
+            new_entries=installed_hooks.get(event,[])
+            # The original installer only appends one complete hook group.
+            if _same_json(old_entries,new_entries):
+                continue
+            if len(new_entries)!=len(old_entries)+1 or not _same_json(new_entries[:-1],old_entries):
+                raise Conflict("Installation delta is not an appended hook group")
+            expected=new_entries[-1]
+            entries=live_hooks.get(event)
+            if not isinstance(entries,list):
+                raise Conflict("Owned hook event is missing or changed")
+            indexes=[i for i,v in enumerate(entries) if _same_json(v,expected)]
+            if len(indexes)!=1:
+                raise Conflict("Owned hook group is missing, changed, or ambiguous")
+            del entries[indexes[0]]
+            removed+=1
+            if not entries and event not in original_hooks:
+                del live_hooks[event]
+        if not removed:
+            raise Conflict("No transaction-owned hook groups to detach")
+        if not live_hooks and "hooks" not in original:
+            del live["hooks"]
+    # Refuse remaining references to this exact handler in the current
+    # document (including a copied/modified hook). Do not erase them.
+    # Check strings rather than serialized JSON to avoid escaped paths.
+    handler=str(runtime/"bin/agent_notify_native.py").replace("/",chr(92)).casefold()
+    def references(value):
+        if isinstance(value,str):
+            return handler in value.replace("/",chr(92)).casefold()
+        if isinstance(value,list):return any(references(v) for v in value)
+        if isinstance(value,dict):return any(references(v) for v in value.values())
+        return False
+    # A preexisting exact handler was not owned by the selected transaction.
+    # Leave it intact and refuse to represent this as complete detachment.
+    if references(live):
+        raise Conflict("Additional handler references remain; inspect manually")
+    output=before if before is not None and current==installed else json_bytes(live)
+    return Change(agent,current,output)
+
+
+def detach_plan(home,identifier,agent,runtime,python):
+    change=_detachment_change(home,identifier,agent,runtime,python)
+    return {"mode":"detach_plan","agent":agent,"installation_transaction":identifier,
+            "expected_current_sha256":checksum(change.before),"result_sha256":checksum(change.after),
+            "changed":False}
+
+
+def detach(home,identifier,agent,runtime,python,expected_current_sha256):
+    if not isinstance(expected_current_sha256,str) or not re.fullmatch("[a-f0-9]{64}",expected_current_sha256):
+        raise Conflict("Require reviewed current configuration checksum")
+    with locked(home) as directory:
+        change=_detachment_change(home,identifier,agent,runtime,python)
+        if checksum(change.before)!=expected_current_sha256:
+            raise Conflict("Detachment plan changed; inspect again")
+        target=safe_path(home,relative(agent))
+        if read(target)!=change.before:
+            raise Conflict("Configuration changed before detachment backup")
+        receipt=uuid.uuid4().hex
+        transaction=directory/receipt
+        transaction.mkdir()
+        # A normal v1 rollback transaction: its before image is the live
+        # pre-detachment file, not the old installation backup.
+        atomic_write(transaction/(agent+".before"),change.before,acl_source=target)
+        manifest={"version":1,"changes":[{"agent":agent,"before":checksum(change.before),
+                                           "after":checksum(change.after)}]}
+        atomic_write(transaction/"manifest.json",json_bytes(manifest))
+        if read(target)!=change.before:
+            raise Conflict("Configuration changed during detachment; no replacement")
+        try:
+            atomic_write(target,change.after)
+            if read(target)!=change.after:
+                raise Conflict("Detachment replacement not verified")
+        except (OSError,ValueError) as exc:
+            raise Conflict("Detachment incomplete; inspect rollback transaction "+receipt) from exc
+        return {"mode":"detached","agent":agent,"transaction":receipt,
+                "installation_transaction":identifier,"result_sha256":checksum(change.after)}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=("plan", "apply", "rollback"))
+    p.add_argument("command", choices=("plan", "apply", "rollback", "detach-plan", "detach"))
     p.add_argument("--home", type=Path, required=True, help="Explicit target home directory")
     p.add_argument("--runtime", type=Path, default=ROOT)
     p.add_argument("--agent", choices=sorted(INVENTORY), action="append")
     p.add_argument("--transaction")
+    p.add_argument("--expect-current-sha256")
     a = p.parse_args()
     try:
         # absolute() rather than resolve(): retain detectable symlinks at the home root.
@@ -378,6 +516,11 @@ def main():
             if not a.transaction:
                 p.error("rollback requires --transaction")
             result = rollback(home, a.transaction)
+        elif a.command in ("detach-plan","detach"):
+            if not a.transaction or not a.agent or len(a.agent)!=1:
+                p.error("detachment requires an installation --transaction and exactly one --agent")
+            args=(home,a.transaction,a.agent[0],runtime,sys.executable)
+            result=detach_plan(*args) if a.command=="detach-plan" else detach(*args,a.expect_current_sha256)
         else:
             if not a.agent:
                 p.error("select one or more agents with --agent")

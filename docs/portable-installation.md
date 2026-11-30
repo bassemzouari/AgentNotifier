@@ -120,6 +120,34 @@ to a separate location; do not remove shared roots such as ~/.agents or
 unrelated directories. Full removal of the Windows sender registration is not
 implemented. Preserve Windows notification preferences and history by default.
 
+### Selective native hook detachment
+
+Exact rollback remains preferred when the configuration is unchanged. For
+Claude, Codex, and Antigravity shared JSON configurations with later edits,
+the selective detachment operation reconstructs the original installation
+using its transaction backup, the original runtime path, and the original
+Python interpreter. Both the original and installed byte checksums must match.
+
+    python scripts/configure_native.py detach-plan --home "$HOME" --runtime $runtime --agent claude --transaction INSTALLATION_TRANSACTION
+    python scripts/configure_native.py detach --home "$HOME" --runtime $runtime --agent claude --transaction INSTALLATION_TRANSACTION --expect-current-sha256 SHA256
+
+Review the plan and use its expected_current_sha256. Each invocation targets
+one adapter. Only complete, unique matching hook groups appended by that
+transaction are removed. Modified, duplicated, missing or additional literal
+handler references cause refusal. Later unrelated JSON settings and hook groups
+are preserved semantically; formatting may change. An originally absent shared
+file is retained as valid JSON rather than deleted. Dedicated Copilot and
+OpenCode files still require exact rollback or manual conflict resolution.
+A preexisting hook is not attributed to a later installation transaction.
+The new detachment transaction backs up the current file, preserves its DACL
+and can itself be reversed using the existing rollback command.
+
+Quiesce the target application during configuration edits. The installer lock
+coordinates AgentNotifier installers, not arbitrary application writers;
+checksum checks are not a general filesystem compare-and-swap. The local
+transaction is consistency evidence, not an authenticated provenance record.
+Do not apply detachment to an installation without authorization.
+
 ### Reversible archive and restore
 
 For a dedicated portable installation only, the archive workflow moves the

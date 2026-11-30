@@ -163,5 +163,149 @@ class ConfigureTests(unittest.TestCase):
             m.plan(self.home, self.runtime, self.agents, self.python)
 
 
+class SelectiveDetachTests(unittest.TestCase):
+    setUp=ConfigureTests.setUp
+    tearDown=ConfigureTests.tearDown
+    put=ConfigureTests.put
+    apply=ConfigureTests.apply
+
+    def plan(self,receipt,agent):
+        return m.detach_plan(self.home,receipt,agent,self.runtime,self.python)
+
+    def detach(self,receipt,agent,plan=None):
+        plan=self.plan(receipt,agent) if plan is None else plan
+        return m.detach(self.home,receipt,agent,self.runtime,self.python,
+                        plan["expected_current_sha256"])
+
+    def test_shared_hooks_preserve_later_edits_and_can_be_restored(self):
+        for agent in ("claude","codex","antigravity"):
+            with self.subTest(agent=agent):
+                original={"unrelated":{"keep":1}}
+                if agent!="antigravity":
+                    original["hooks"]={"Stop":[{"hooks":[{"type":"command","command":"foreign"}]}]}
+                path=self.put(agent,m.json_bytes(original))
+                receipt=self.apply([agent])["transaction"]
+                live=json.loads(path.read_bytes())
+                live["unrelated"]["new"]=True
+                live["later"]=["preserve"]
+                if agent!="antigravity":
+                    live["hooks"]["Stop"].insert(0,{"hooks":[{"type":"command","command":"later"}]})
+                current=m.json_bytes(live);path.write_bytes(current)
+                expected=json.loads(m.json_bytes(original))
+                expected["unrelated"]["new"]=True
+                expected["later"]=["preserve"]
+                if agent!="antigravity":
+                    expected["hooks"]["Stop"].insert(0,{"hooks":[{"type":"command","command":"later"}]})
+                plan=self.plan(receipt,agent)
+                self.assertEqual(path.read_bytes(),current)
+                self.assertFalse(plan["changed"])
+                self.assertEqual(plan["expected_current_sha256"],m.checksum(current))
+                result=self.detach(receipt,agent,plan)
+                self.assertEqual(json.loads(path.read_bytes()),expected)
+                self.assertEqual(m.checksum(path.read_bytes()),plan["result_sha256"])
+                self.assertEqual(result["installation_transaction"],receipt)
+                self.assertNotEqual(result["transaction"],receipt)
+                m.rollback(self.home,result["transaction"])
+                self.assertEqual(path.read_bytes(),current)
+
+    def test_exact_unchanged_shared_config_restores_original_bytes(self):
+        original=b'{ "unrelated": 42 }'+bytes([13,10])
+        path=self.put("claude",original)
+        receipt=self.apply(["claude"])["transaction"]
+        self.detach(receipt,"claude")
+        self.assertEqual(path.read_bytes(),original)
+
+    def test_created_file_remains_valid_empty_json_without_deletion(self):
+        receipt=self.apply(["codex"])["transaction"]
+        path=self.home/m.relative("codex")
+        installed=path.read_bytes()
+        result=self.detach(receipt,"codex")
+        self.assertEqual(json.loads(path.read_bytes()),{})
+        m.rollback(self.home,result["transaction"])
+        self.assertEqual(path.read_bytes(),installed)
+
+    def test_stale_plan_refused(self):
+        receipt=self.apply(["claude"])["transaction"]
+        path=self.home/m.relative("claude")
+        plan=self.plan(receipt,"claude")
+        doc=json.loads(path.read_bytes());doc["new"]=1
+        current=m.json_bytes(doc);path.write_bytes(current)
+        with self.assertRaises(m.Conflict):self.detach(receipt,"claude",plan)
+        self.assertEqual(path.read_bytes(),current)
+
+    def test_duplicate_or_modified_owned_hook_refused(self):
+        receipt=self.apply(["claude"])["transaction"]
+        path=self.home/m.relative("claude");installed=path.read_bytes()
+        for kind in ("duplicate","modified","missing","extra_reference"):
+            with self.subTest(kind=kind):
+                live=json.loads(installed)
+                entries=live["hooks"]["Stop"]
+                if kind=="duplicate":entries.append(entries[0])
+                elif kind=="modified":entries[0]["hooks"][0]["timeout"]=11
+                elif kind=="missing":entries.clear()
+                else:live["other"]=str(self.runtime/"bin/agent_notify_native.py")
+                current=m.json_bytes(live);path.write_bytes(current)
+                with self.assertRaises(m.Conflict):self.plan(receipt,"claude")
+                self.assertEqual(path.read_bytes(),current)
+
+    def test_tampered_backup_or_wrong_runtime_refused(self):
+        path=self.put("claude",b'{"original":true}')
+        receipt=self.apply(["claude"])["transaction"]
+        current=path.read_bytes()
+        with self.assertRaises(m.Conflict):
+            m.detach_plan(self.home,receipt,"claude",self.root/"wrong",self.python)
+        backup=self.home/m.BACKUPS/receipt/"claude.before"
+        backup.write_bytes(b'{"tampered":true}')
+        with self.assertRaises(m.Conflict):self.plan(receipt,"claude")
+        self.assertEqual(path.read_bytes(),current)
+
+    def test_dedicated_files_and_wrong_transaction_refused(self):
+        receipt=self.apply(["copilot","opencode","claude"])["transaction"]
+        for agent in ("copilot","opencode","codex"):
+            with self.subTest(agent=agent),self.assertRaises(m.Conflict):
+                self.plan(receipt,agent)
+        self.assertTrue((self.home/m.relative("copilot")).exists())
+
+    def test_preexisting_owned_hook_is_not_removed(self):
+        installed=m.desired("claude",None,self.runtime,self.python)
+        data=json.loads(installed)
+        # Install only the missing events; an existing Stop hook was not
+        # created by the new transaction and must not be silently removed.
+        data["hooks"]={"Stop":data["hooks"]["Stop"]}
+        path=self.put("claude",m.json_bytes(data))
+        receipt=self.apply(["claude"])["transaction"]
+        current=path.read_bytes()
+        with self.assertRaises(m.Conflict):self.plan(receipt,"claude")
+        self.assertEqual(path.read_bytes(),current)
+
+    def test_read_only_plan_creates_no_transaction_and_bad_json_refused(self):
+        receipt=self.apply(["antigravity"])["transaction"]
+        path=self.home/m.relative("antigravity")
+        before={f.name for f in (self.home/m.BACKUPS).iterdir()}
+        self.plan(receipt,"antigravity")
+        self.assertEqual(before,{f.name for f in (self.home/m.BACKUPS).iterdir()})
+        malformed=b'{"a":1,"a":2}';path.write_bytes(malformed)
+        with self.assertRaises(m.Conflict):self.plan(receipt,"antigravity")
+        self.assertEqual(path.read_bytes(),malformed)
+
+    def test_atomic_replacement_failure_keeps_recovery_receipt(self):
+        receipt=self.apply(["claude"])["transaction"]
+        path=self.home/m.relative("claude");current=path.read_bytes()
+        plan=self.plan(receipt,"claude")
+        directory=self.home/m.BACKUPS
+        before={f.name for f in directory.iterdir()}
+        original=m.atomic_write
+        def fail(target,data,**kwargs):
+            if target==path:raise OSError("fixture failure")
+            return original(target,data,**kwargs)
+        with patch.object(m,"atomic_write",side_effect=fail):
+            with self.assertRaises((OSError,m.Conflict)):self.detach(receipt,"claude",plan)
+        self.assertEqual(path.read_bytes(),current)
+        added={f.name for f in directory.iterdir()}-before
+        self.assertEqual(len(added),1)
+        m.rollback(self.home,added.pop())
+        self.assertEqual(path.read_bytes(),current)
+
+
 if __name__ == "__main__":
     unittest.main()

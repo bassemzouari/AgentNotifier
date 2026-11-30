@@ -2,6 +2,8 @@
 
 ## Unreleased - portable archival
 
+- Add transaction-backed selective detachment of shared JSON native hooks with reviewed checksums and reversible backups.
+
 - Add explicit, content- and generation-checked reversible archival and restore of quiescent dedicated portable roots.
 
 ## 0.7.0-rc.2 (2026-11-30)
