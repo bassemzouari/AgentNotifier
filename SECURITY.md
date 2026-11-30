@@ -14,8 +14,11 @@ notes.
 Release artifacts must be independently checked using a trusted expected
 SHA-256 before extraction. The maintainer-side verifier checks the same bytes
 for inventory, manifest, source and version agreement without executing ZIP
-contents. These checks are not code signing or publisher authentication. See
-docs/public-readiness.md in the source checkout for remaining review gates.
+contents. The digest-only mode is not code signing or publisher authentication.
+The source checkout also supports optional detached checksum signatures using
+an independently trusted OpenSSH executable and publisher trust anchor.
+No published release has a publisher signature yet. See
+docs/release-signatures.md and docs/public-readiness.md in the source checkout.
 
 ## Proposed support scope
 
