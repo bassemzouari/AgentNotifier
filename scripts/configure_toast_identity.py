@@ -6,6 +6,7 @@ delete notification history or reset Windows notification preferences.
 import argparse
 import ctypes as C
 from ctypes import wintypes as W
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,15 +34,18 @@ def expected_values(root):
     }
 
 
+def _values_from_key(key):
+    count = winreg.QueryInfoKey(key)
+    if count[0]:
+        raise store.StoreError("Sender registration contains unexpected subkeys")
+    return {name: (value, kind) for name, value, kind in
+            (winreg.EnumValue(key, i) for i in range(count[1]))}
+
+
 def registry_values():
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY + "\\" + IDENTITY) as key:
-            count = winreg.QueryInfoKey(key)
-            if count[0]:
-                raise store.StoreError("Sender registration contains unexpected subkeys")
-            values = {name: (value, kind) for name, value, kind in
-                      (winreg.EnumValue(key, i) for i in range(count[1]))}
-            return values
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, KEY + chr(92) + IDENTITY) as key:
+            return _values_from_key(key)
     except FileNotFoundError:
         return None
 
@@ -140,13 +144,137 @@ def configure(root, operation):
         return {"mode": "enable", **after}
 
 
+# Preserve the Windows sender itself: retirement changes only the private
+# ownership value. No key deletion, new identity, or preference/history edit.
+RETIRED_PREFIX = "retired:"
+
+
+def retired_values(fingerprint):
+    if not isinstance(fingerprint,str) or not store.HASH.fullmatch(fingerprint):
+        raise store.StoreError("Invalid sender retirement fingerprint")
+    values=expected_values("")
+    values["AgentNotifierRoot"]=(RETIRED_PREFIX+fingerprint,winreg.REG_SZ)
+    return values
+
+
+def retired_fingerprint(values):
+    if not isinstance(values,dict):return None
+    marker=values.get("AgentNotifierRoot")
+    if not isinstance(marker,tuple) or len(marker)!=2 or not isinstance(marker[0],str):
+        return None
+    if not marker[0].startswith(RETIRED_PREFIX):return None
+    digest=marker[0][len(RETIRED_PREFIX):]
+    if not store.HASH.fullmatch(digest):return None
+    return digest if values==retired_values(digest) else None
+
+
+def _retirement_receipt(root):
+    from plan_recovery_task import current_user_sid
+    pointer=store.pointer(root)
+    if pointer["current"] is None:
+        raise store.StoreError("Require an activated installation")
+    payload={"version":1,"identity":IDENTITY,"root":str(root),
+             "sid":current_user_sid(),"generation":pointer["generation"],
+             "runtime":pointer["current"]}
+    digest=hashlib.sha256(json.dumps(payload,sort_keys=True,ensure_ascii=True,
+                                     separators=(",",":")).encode("ascii")).hexdigest()
+    return {**payload,"fingerprint":digest}
+
+
+def _disabled(root):
+    path=config_path(root)
+    if path.exists():
+        if store.read_json(path)!=CONFIG:
+            raise store.StoreError("Foreign sender configuration")
+        return False
+    return True
+
+
+def retirement_plan(root):
+    root=store.verify_root(root)
+    disabled=_disabled(root)
+    values=registry_values()
+    receipt=_retirement_receipt(root)
+    owned=values==expected_values(root)
+    retired=retired_fingerprint(values)
+    state=("absent" if values is None else "owned" if owned else
+           "retired" if retired else "conflicting")
+    return {"mode":"retire_plan","registration":state,
+            "configured":not disabled,"can_retire":disabled and owned,
+            "fingerprint":receipt["fingerprint"] if disabled and owned else None,
+            "can_restore_from_receipt":disabled and retired==receipt["fingerprint"],
+            "changed":False,"registration_retained":True,
+            "quiescence_verified":False}
+
+
+def _replace_marker(before,after):
+    # Recheck the exact inventory on the same open key before changing the
+    # single application-owned value. External registry writers are not locked.
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER,KEY+chr(92)+IDENTITY,0,
+                        winreg.KEY_READ|winreg.KEY_SET_VALUE) as key:
+        if _values_from_key(key)!=before:
+            raise store.StoreError("Sender registration changed; no replacement")
+        value,kind=after["AgentNotifierRoot"]
+        winreg.SetValueEx(key,"AgentNotifierRoot",0,kind,value)
+        if _values_from_key(key)!=after:
+            raise store.StoreError("Sender change did not verify; inspect actual state")
+
+
+def change_retirement(root,operation,fingerprint,receipt_path,confirmed=False):
+    # Reuse the external, no-overwrite receipt writer used by scheduler
+    # registration archival; it flushes and verifies before mutation.
+    from plan_recovery_task import _receipt_path,_write_receipt
+    if (os.name!="nt" or operation not in ("retire","restore")
+            or not confirmed or not isinstance(fingerprint,str)
+            or not store.HASH.fullmatch(fingerprint)):
+        raise store.StoreError("Require reviewed fingerprint and explicit quiescence confirmation")
+    root=store.verify_root(root)
+    path=_receipt_path(root,receipt_path)
+    with store.file_lock(root/"install.lock"):
+        if not _disabled(root):
+            raise store.StoreError("Disable the dedicated sender before changing ownership")
+        receipt=_retirement_receipt(root)
+        if receipt["fingerprint"]!=fingerprint:
+            raise store.StoreError("Installation or user changed; inspect again")
+        owned=expected_values(root)
+        retired=retired_values(fingerprint)
+        if operation=="retire":
+            if registry_values()!=owned:
+                raise store.StoreError("Sender ownership not established")
+            _write_receipt(path,receipt)
+            if not _disabled(root) or _retirement_receipt(root)!=receipt:
+                raise store.StoreError("Installation changed during retirement")
+            _replace_marker(owned,retired)
+        else:
+            if store.read_json(path)!=receipt:
+                raise store.StoreError("Invalid or foreign sender receipt")
+            if registry_values()!=retired:
+                raise store.StoreError("Retired sender fingerprint or inventory changed")
+            _replace_marker(retired,owned)
+        if registry_values()!=(retired if operation=="retire" else owned) or not _disabled(root):
+            raise store.StoreError("Sender ownership transition not verified; inspect actual state")
+        return {"mode":"retired" if operation=="retire" else "restored",
+                "fingerprint":fingerprint,"receipt":str(path),"configured":False,
+                "registration_retained":True,"notification_history_modified":False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", required=True, type=Path)
-    parser.add_argument("operation", choices=["plan", "enable", "disable"])
+    parser.add_argument("operation", choices=["plan", "enable", "disable", "retire-plan", "retire", "restore"])
+    parser.add_argument("--expect-fingerprint")
+    parser.add_argument("--receipt",type=Path)
+    parser.add_argument("--confirm-quiescent",action="store_true")
     a = parser.parse_args()
     try:
-        print(json.dumps(configure(a.root.absolute(), a.operation)))
+        root=a.root.absolute()
+        if a.operation=="retire-plan":
+            result=retirement_plan(root)
+        elif a.operation in ("retire","restore"):
+            result=change_retirement(root,a.operation,a.expect_fingerprint,a.receipt,a.confirm_quiescent)
+        else:
+            result=configure(root,a.operation)
+        print(json.dumps(result))
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({"error": type(exc).__name__, "message": str(exc)}), file=sys.stderr)

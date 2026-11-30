@@ -2,6 +2,8 @@
 
 ## Unreleased - portable archival
 
+- Retire and restore disabled sender ownership with a verified external receipt, retaining the Windows sender registration and its settings.
+
 - Archive and restore disabled recovery registrations with external verified receipts and exact reproducibility preflight; preserve application history.
 
 - Add fingerprint-guarded pause/resume of the fixed owned recovery task without deleting its registration or stopping instances.

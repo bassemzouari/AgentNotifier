@@ -154,3 +154,26 @@ banner/action interaction, reboot/logon acceptance, complete uninstallation,
 signing and final public-readiness review. No public release is authorized.
 The candidate must still pass its own exact-commit CI, archive integrity and
 extracted-archive acceptance before private distribution.
+
+## Sender retirement hosted Windows acceptance
+
+PR #29 adds an explicitly opted-in test on disposable GitHub-hosted Windows
+runners. It creates a unique synthetic AppUserModelId registration and a real
+managed installation in a temporary directory, checks conflicting inventory,
+retires and restores the ownership marker using the actual winreg backend,
+compares the readable registry security descriptor before and after both
+transitions, checks the external receipt and synthetic history, and removes
+only its own fixture leaf. The fixed production sender is never modified.
+Ordinary local regression runs skip this test; explicit opt-in outside the
+hosted environment fails. CI results must be inspected for actual execution,
+not just a successful skipped test. This does not exercise the user's live
+sender, Windows notification history/UI, custom ACL variants or SACL auditing.
+The previously declined workstation mutation is not retried.
+
+First hosted attempt (`fdb7bfb`): all six jobs reached the new test but
+failed at the initial PowerShell Get-Acl query, before retirement. The
+fixture registration and exact value read had succeeded. Replace the
+provider subprocess with native RegGetKeySecurity using READ_CONTROL and
+owner/group/DACL information; compare the self-relative descriptor bytes.
+The exact provider error was not retained by the initial test. New CI
+must establish the actual acceptance result; no production test is implied.
