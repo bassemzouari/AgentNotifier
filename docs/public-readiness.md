@@ -100,8 +100,12 @@ Python versions are not operationally accepted.
   hook detachment, receipt-gated archive/restore, and a documented procedure.
   Hosted registry/filesystem acceptance is not a complete live production
   teardown; operator quiescence and manual review remain mandatory.
-- Pending: decide signing/provenance policy and distribution security; a hash
-  from the same release account is not independent publisher authentication.
+- Optional detached checksum signature verification is integrated (PR #37).
+  Real publisher authentication still requires an approved signing identity,
+  protected custody, independently distributed trust anchor and rotation policy.
+  Existing releases are unsigned; see [release signatures](release-signatures.md).
+- See [stable acceptance gates](stable-acceptance-gates.md) for the remaining
+  controlled interactive tests, evidence requirements and owner decisions.
 - Pending: define supported versions, security reporting/contact and update
   policy before public stable release. Proposed support scope and reporting
   workflow are documented in SECURITY.md; owner approval is still required.
