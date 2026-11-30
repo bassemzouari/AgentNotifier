@@ -7,7 +7,7 @@ export const AgentNotifications = async ({ directory, client }) => {
     if (!sid || process.env.AGENT_NOTIFY_MUTE === '1') return;
     // Preserve legacy persistent-owner suppression. A scoped owner must reach
     // the native handler, which validates its registered live process identity.
-    if (process.env.AGENT_NOTIFY_WRAPPED === '1' && !process.env.AGENT_NOTIFY_OWNER_TASK) return;
+    if (process.env.AGENT_NOTIFY_WRAPPED === '1' && process.env.AGENT_NOTIFY_OWNER_TASK === undefined) return;
     // OpenCode's one-shot runner can exit before asynchronous event subscribers settle.
     // Bounded synchronous delivery ensures the short local notification helper finishes.
     try {

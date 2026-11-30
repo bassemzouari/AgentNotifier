@@ -287,12 +287,12 @@ class NativePolicyTests(unittest.TestCase):
         self.assertEqual(self.deliver.call_count,1)
 
     def test_wrong_agent_or_unregistered_owner_never_suppresses(self):
-        for tid in (self.scoped_task(agent="copilot"),self.scoped_task(scoped=False),"a"*32,"invalid"):
-            x=self.payload(session=tid)
+        for tid in (self.scoped_task(agent="copilot"),self.scoped_task(scoped=False),"a"*32,"invalid",""):
+            x=self.payload(session=tid or "empty-owner")
             with patch.dict(os.environ,{"AGENT_NOTIFY_WRAPPED":"1","AGENT_NOTIFY_OWNER_TASK":tid}):
                 m.native.handle("claude","UserPromptSubmit",x)
                 m.native.handle("claude","Stop",x)
-        self.assertEqual(self.deliver.call_count,4)
+        self.assertEqual(self.deliver.call_count,5)
 
     def test_explicit_global_environment_mute_is_preserved(self):
         tid=self.scoped_task()

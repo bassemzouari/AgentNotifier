@@ -42,6 +42,8 @@ await hooks.event({event:{type:'session.idle',properties:{sessionID:'session'}}}
                 ("direct", {}, 2),
                 ("legacy", {"AGENT_NOTIFY_WRAPPED": "1"}, 0),
                 ("scoped", {"AGENT_NOTIFY_WRAPPED": "1", "AGENT_NOTIFY_OWNER_TASK": "a"*32}, 2),
+                ("empty-owner", {"AGENT_NOTIFY_WRAPPED": "1", "AGENT_NOTIFY_OWNER_TASK": ""}, 2),
+                ("malformed-owner", {"AGENT_NOTIFY_WRAPPED": "1", "AGENT_NOTIFY_OWNER_TASK": "invalid"}, 2),
                 ("muted", {"AGENT_NOTIFY_WRAPPED": "1", "AGENT_NOTIFY_OWNER_TASK": "a"*32,
                            "AGENT_NOTIFY_MUTE": "1"}, 0),
             ):
