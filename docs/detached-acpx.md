@@ -375,3 +375,24 @@ watch output against native hook identities for distinct requests in an
 isolated session. Require an independent exclusivity/identity guarantee
 before enabling cross-source delivery suppression. No new correlation data
 is collected or persisted by this documentation change.
+
+### Live negative acceptance (OpenCode 1.19.6 / ACPX 0.23.0)
+
+Two isolated persistent requests with identical prompt text completed, with
+distinct ACPX request IDs and matching start/complete native hook pairs in
+one native session. Record-bound watch cursors were verified. Neither request
+exposed a live `user_message_chunk` identity. Upstream event.ts confirms that
+this emission is on the replay path; live text deltas are assistant-only.
+The opt-in version-pinned compatibility test preserves this negative result.
+To reproduce, set AGENT_NOTIFIER_OPENCODE_FIXTURE_EXE and
+AGENT_NOTIFIER_ACPX_FIXTURE_ENTRY to the installed trusted executable and
+ACPX dist/cli.js respectively, then run
+`python -m unittest discover -s tests -p test_opencode_live_fixture.py -k persistent -v`.
+No production handler is invoked; a temporary recorder substitutes for it.
+The test uses an isolated ACPX home and closes its named fixture session.
+
+An alternative investigation is to join a live ACP assistant message ID to
+its native assistant record's parentID via a supported, appropriately scoped
+native interface. This is not yet an attribution contract: access to the
+correct native instance, message role, parent session, exclusivity and replay
+behavior must all be verified. Until then no cross-source suppression changes.
