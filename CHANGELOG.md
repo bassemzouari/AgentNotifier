@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased - portable archival
+
+- Add explicit, content- and generation-checked reversible archival and restore of quiescent dedicated portable roots.
+
 ## 0.7.0-rc.2 (2026-11-30)
 
 Private release candidate. Not a public or stable release.

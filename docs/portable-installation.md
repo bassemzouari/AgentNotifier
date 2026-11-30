@@ -120,6 +120,43 @@ to a separate location; do not remove shared roots such as ~/.agents or
 unrelated directories. Full removal of the Windows sender registration is not
 implemented. Preserve Windows notification preferences and history by default.
 
+### Reversible archive and restore
+
+For a dedicated portable installation only, the archive workflow moves the
+complete verified directory to its unused sibling named
+<original-name>.agent-notifier-archived. It never recursively deletes or copies
+the installation. Keep a separate backup before proceeding.
+
+    python scripts/portable_install.py --root $runtime archive-plan
+
+Review the returned generation and fingerprint. After stopping new launches,
+verifying all pinned processes and external references, rolling back owned
+native hook transactions, and reviewing sender/scheduler ownership, explicitly
+confirm quiescence. If the named scheduler query is unavailable, independently
+verify absence of references. If another sender registration exists, verify it
+does not refer to this installation. Neither case proves detachment.
+
+    python scripts/portable_install.py --root $runtime --expect-generation N --expect-fingerprint SHA256 --confirm-quiescent archive
+    python scripts/portable_install.py --root $runtime --expect-generation N --expect-fingerprint SHA256 --confirm-quiescent restore
+
+Save the original root, generation and fingerprint outside the installation.
+Restore moves the identical archived tree back to the original absent path;
+it does not reinstate external integrations. Reconfigure those separately.
+The operation checks exact known file and directory inventory, hashes every
+regular file, rejects reparse points, hardlinks, unknown files, invalid
+releases, known active references and unsettled database state. It refuses
+existing destinations. It does not remove a sender registration, task or hook.
+The digest detects changed contents, not malicious ownership claims. Legacy
+or otherwise unsupported layouts require manual review.
+
+The existing runtime does not provide a global lock against old launchers,
+agents, arbitrary processes or external configuration changes. These checks
+are snapshots, not a proof of exclusive access. The confirmation asserts that
+the operator has quiesced the installation; it is not a replacement for that
+review. A failed rename is not retried or converted to copy/delete. Recovery
+after interruption is to inspect the two sibling paths; never overwrite one
+with the other. No deletion, registry writes, or scheduler changes occur.
+
 The existing migrated production root is not a clean portable installation;
 do not attempt to uninstall it with this procedure.
 
