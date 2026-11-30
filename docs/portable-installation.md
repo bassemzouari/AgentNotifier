@@ -170,8 +170,45 @@ definition is retained. A new scheduler instance can race with pause; inspect
 the returned running_instances and verify quiescence independently. The
 installer lock does not serialize unrelated Task Scheduler clients.
 
-A paused task is still an external reference and must be reviewed separately
-before portable archival. Sender registration and Windows notification
+A paused task is still an external reference. To remove its registration,
+use the separate disabled-registration archival workflow below.
+
+### Remove and restore a disabled recovery registration
+
+    python scripts/plan_recovery_task.py --root $runtime --operation remove-plan
+    python scripts/plan_recovery_task.py --root $runtime --operation remove --expect-fingerprint SHA256 --receipt C:/Backups/recovery-receipt.json
+    python scripts/plan_recovery_task.py --root $runtime --operation restore --expect-fingerprint SHA256 --receipt C:/Backups/recovery-receipt.json
+
+The task must first be paused and idle. Removal verifies ownership, full
+task XML and the readable owner/group/DACL security descriptor, and writes a
+create-only, verified receipt outside the installation before deleting the
+fixed task registration. Keep that receipt in a protected backup directory.
+No audit ACL or explicit security descriptor in XML is supported. Both
+removal and restoration first create a uniquely named disabled preflight
+registration in the same scheduler folder, verify exact default permissions
+and definition (apart from the URI), then remove only that preflight task.
+If Windows cannot reproduce the original security descriptor, refuse the
+operation. The original task is rechecked after preflight before removal.
+
+Restore requires the original installation path to exist and the same user
+and Python interpreter. It uses create-only registration, disabled with
+registration triggers ignored; it verifies the exact original XML and
+descriptor. Resume separately using a newly reviewed fingerprint.
+If any operation fails, inspect the actual registration and retained
+receipt before retrying; a failed verification can leave a disabled
+registration or named preflight needing manual review. No automatic
+overwrite, privilege escalation or destructive rollback is performed.
+
+Task Scheduler history and last-run metadata are not restored by registration
+recreation. AgentNotifier's own history/database is not modified. The task
+folder and external writers are not globally locked, so preflight and
+fingerprints are consistency checks, not proof against a concurrent
+administrator. Use only with authorized changes and quiescent applications.
+
+References:
+- https://learn.microsoft.com/en-us/windows/win32/api/taskschd/nf-taskschd-iregisteredtask-getsecuritydescriptor
+- https://learn.microsoft.com/en-us/windows/win32/api/taskschd/ne-taskschd-task_creation
+ Sender registration and Windows notification
 history are preserved. Never use these operations on a live installation
 unless that change has been explicitly authorized.
 

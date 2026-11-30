@@ -2,6 +2,7 @@
 import datetime as dt
 from pathlib import Path
 import subprocess
+import tempfile
 import sys
 import unittest
 from contextlib import nullcontext
@@ -133,3 +134,104 @@ class RecoveryTaskControlTests(unittest.TestCase):
         with patch.object(plan,"task_control",side_effect=[self.enabled,plan.store.StoreError("fixture failure")]) as control:
             with self.assertRaises(plan.store.StoreError):self.change("pause")
             self.assertEqual(control.call_count,2)
+
+class RecoveryRegistrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix="notifier-registration-test-")
+        self.addCleanup(self.tmp.cleanup)
+        self.base=Path(self.tmp.name)
+        self.root=self.base/"managed";self.root.mkdir()
+        self.path=self.base/"receipt.json"
+        self.pythonw=Path(r"C:/Fixture Python/pythonw.exe")
+        self.sid="S-1-5-21-100-200-300-1001"
+        xml=plan.task_xml(self.root,self.pythonw,self.sid,dt.datetime(2099,1,1,tzinfo=dt.timezone.utc))
+        xml=xml.replace("<Enabled>true</Enabled><Hidden>","<Enabled>false</Enabled><Hidden>")
+        self.snapshot={"xml":xml,"sddl":"O:SYG:SYD:(A;;FA;;;SY)","enabled":False,"state":1,"instances":0}
+        self.receipt=plan._registration_receipt(self.snapshot,self.root,self.pythonw,self.sid)
+        self.fingerprint=self.receipt["fingerprint"]
+        for name,value in (("verify_root",self.root),("file_lock",nullcontext())):
+            p=patch.object(plan.store,name,return_value=value)
+            p.start();self.addCleanup(p.stop)
+
+    def change(self,op,fingerprint=None,path=None):
+        return plan.archive_registration(self.root,self.pythonw,self.sid,op,
+            self.fingerprint if fingerprint is None else fingerprint,self.path if path is None else path)
+
+    def test_removal_plan_read_only(self):
+        with patch.object(plan,"registration_control",return_value=self.snapshot) as bridge:
+            report=plan.removal_plan(self.root,self.pythonw,self.sid)
+            bridge.assert_called_once_with()
+        self.assertTrue(report["can_remove"])
+        self.assertEqual(report["fingerprint"],self.fingerprint)
+        self.assertFalse(self.path.exists())
+
+    def test_enabled_or_busy_registration_cannot_be_removed(self):
+        for change in ({"enabled":True,"state":3},{"instances":1},{"state":4}):
+            with self.subTest(change=change),patch.object(plan,"registration_control",return_value={**self.snapshot,**change}) as bridge:
+                self.assertFalse(plan.removal_plan(self.root,self.pythonw,self.sid)["can_remove"])
+                with self.assertRaises(plan.store.StoreError):self.change("remove")
+                self.assertEqual(bridge.call_count,2)
+                self.assertFalse(self.path.exists())
+
+    def test_receipt_is_written_before_removal(self):
+        def bridge(operation="inspect",**fields):
+            if operation=="inspect":return self.snapshot
+            self.assertEqual(operation,"remove")
+            self.assertEqual(plan.store.read_json(self.path),self.receipt)
+            self.assertEqual(fields["sddl"],self.snapshot["sddl"])
+            return {"removed":True}
+        with patch.object(plan,"registration_control",side_effect=bridge):
+            result=self.change("remove")
+        self.assertEqual(result["mode"],"removed")
+        self.assertFalse(result["scheduler_history_retained"])
+
+    def test_changed_descriptor_or_stale_fingerprint_refused(self):
+        for snapshot,digest in (({**self.snapshot,"sddl":"changed"},self.fingerprint),(self.snapshot,"0"*64)):
+            with patch.object(plan,"registration_control",return_value=snapshot) as bridge:
+                with self.assertRaises(plan.store.StoreError):self.change("remove",digest)
+                bridge.assert_called_once_with()
+                self.assertFalse(self.path.exists())
+
+    def test_existing_or_internal_receipt_refused(self):
+        self.path.write_text("keep")
+        with patch.object(plan,"registration_control",return_value=self.snapshot) as bridge:
+            with self.assertRaises(plan.store.StoreError):self.change("remove")
+            bridge.assert_called_once_with()
+        self.assertEqual(self.path.read_text(),"keep")
+        with patch.object(plan,"registration_control") as bridge:
+            with self.assertRaises(plan.store.StoreError):self.change("remove",path=self.root/"receipt.json")
+            bridge.assert_not_called()
+
+    def test_bridge_failure_retains_receipt_and_does_not_retry(self):
+        with patch.object(plan,"registration_control",side_effect=[self.snapshot,plan.store.StoreError("preflight failed")]) as bridge:
+            with self.assertRaises(plan.store.StoreError):self.change("remove")
+            self.assertEqual(bridge.call_count,2)
+        self.assertEqual(plan.store.read_json(self.path),self.receipt)
+
+    def test_restore_exact_disabled_registration(self):
+        plan._write_receipt(self.path,self.receipt)
+        with patch.object(plan,"registration_control",return_value=self.snapshot) as bridge:
+            result=self.change("restore")
+            bridge.assert_called_once_with("restore",xml=self.snapshot["xml"],sddl=self.snapshot["sddl"],sid=self.sid)
+        self.assertFalse(result["enabled"])
+        self.assertEqual(plan.store.read_json(self.path),self.receipt)
+
+    def test_tampered_receipt_refused_before_registration(self):
+        plan._write_receipt(self.path,{**self.receipt,"sddl":"modified"})
+        with patch.object(plan,"registration_control") as bridge:
+            with self.assertRaises(plan.store.StoreError):self.change("restore")
+            bridge.assert_not_called()
+
+    def test_restored_security_difference_reported_without_retry(self):
+        plan._write_receipt(self.path,self.receipt)
+        with patch.object(plan,"registration_control",return_value={**self.snapshot,"sddl":"modified"}) as bridge:
+            with self.assertRaises(plan.store.StoreError):self.change("restore")
+            self.assertEqual(bridge.call_count,1)
+        self.assertEqual(plan.store.read_json(self.path),self.receipt)
+
+    def test_explicit_descriptor_requires_manual_handling(self):
+        xml=self.snapshot["xml"].replace("<RegistrationInfo>","<RegistrationInfo><SecurityDescriptor>fixture</SecurityDescriptor>")
+        with patch.object(plan,"registration_control",return_value={**self.snapshot,"xml":xml}) as bridge:
+            with self.assertRaises(plan.store.StoreError):self.change("remove")
+            bridge.assert_called_once_with()
+            self.assertFalse(self.path.exists())
