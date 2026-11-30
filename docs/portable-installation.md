@@ -148,6 +148,33 @@ checksum checks are not a general filesystem compare-and-swap. The local
 transaction is consistency evidence, not an authenticated provenance record.
 Do not apply detachment to an installation without authorization.
 
+### Pause or resume the recovery registration
+
+Use the same Python installation and original managed root as the recovery
+task definition:
+
+    python scripts/plan_recovery_task.py --root $runtime --operation pause-plan
+    python scripts/plan_recovery_task.py --root $runtime --operation pause --expect-fingerprint SHA256
+
+The read-only plan checks the fixed task name, exact bounded recovery action,
+working directory, interactive current-user principal and registration
+description. Review the fingerprint before making a change. The control
+operation refuses running, queued, unknown, changed or mismatched tasks.
+It rechecks the exact task XML inside the Windows Task Scheduler COM bridge
+before toggling Enabled and verifies that other definition fields are unchanged.
+
+To resume, obtain a new pause-plan fingerprint and use --operation resume.
+Resuming may allow Windows to execute an overdue recovery cycle. No direct
+Run or Stop calls, task deletion or registration are performed. The original
+definition is retained. A new scheduler instance can race with pause; inspect
+the returned running_instances and verify quiescence independently. The
+installer lock does not serialize unrelated Task Scheduler clients.
+
+A paused task is still an external reference and must be reviewed separately
+before portable archival. Sender registration and Windows notification
+history are preserved. Never use these operations on a live installation
+unless that change has been explicitly authorized.
+
 ### Reversible archive and restore
 
 For a dedicated portable installation only, the archive workflow moves the
