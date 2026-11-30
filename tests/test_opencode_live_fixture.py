@@ -93,6 +93,37 @@ class LiveOpenCodeFixture(unittest.TestCase):
             recorder.write_text("import json,pathlib,sys\nwith pathlib.Path(__file__).with_name('events.jsonl').open('a',encoding='utf-8') as f:\n    f.write(json.dumps([sys.argv[1:],json.load(sys.stdin)])+'\\n')\n",encoding="utf-8")
             template = (ROOT/"adapters/opencode.js.template").read_text(encoding="utf-8")
             (plugins/"notifier.js").write_text(template.replace("__PYTHON_JSON__",json.dumps(sys.executable)).replace("__HANDLER_JSON__",json.dumps(str(recorder))),encoding="utf-8")
+            if persistent:
+                # Independent fixture-only observer: use the plugin's own SDK,
+                # not a separately exposed server or a full conversation export.
+                (plugins/"identity-probe.js").write_text(
+                    "import {appendFileSync} from 'node:fs';\n"
+                    "const target = " + json.dumps(str(root/"identities.jsonl")) + ";\n"
+                    """export const IdentityProbe = async ({directory, client}) => {
+  const seen = new Set();
+  return {event: async ({event}) => {
+    if (event.type !== 'message.part.delta') return;
+    const p = event.properties;
+    const sid = p.sessionID, mid = p.messageID;
+    if (typeof sid !== 'string' || typeof mid !== 'string') return;
+    const key = JSON.stringify([sid, mid]);
+    if (seen.has(key)) return;
+    seen.add(key);
+    try {
+      const res = await client.session.message({path:{id:sid,messageID:mid},query:{directory}});
+      const info = res?.data?.info;
+      if (info?.role !== 'assistant' || info.id !== mid || info.sessionID !== sid ||
+          typeof info.parentID !== 'string') { seen.delete(key); return; }
+      const parent = (await client.session.message({
+        path:{id:sid,messageID:info.parentID},query:{directory}
+      }))?.data?.info;
+      if (parent?.role !== 'user' || parent.id !== info.parentID ||
+          parent.sessionID !== sid) { seen.delete(key); return; }
+      appendFileSync(target, JSON.stringify({session:sid,assistant:mid,parent:parent.id})+'\\n');
+    } catch { seen.delete(key); }
+  }};
+};
+""",encoding="utf-8")
             with http.server.ThreadingHTTPServer(("127.0.0.1",0),Provider) as server:
                 server.calls = 0
                 worker = threading.Thread(target=server.serve_forever,daemon=True)
@@ -243,32 +274,34 @@ class LiveOpenCodeFixture(unittest.TestCase):
             self.assertEqual(ids,{request:set() for request in requests},
                              "Native user identity evidence changed; review correlation contract")
             print("Two persistent requests completed; native user IDs absent from live ACP watch")
-            # Supported CLI export is used only for the synthetic test session.
-            # Do not persist transcripts or use export for ordinary production monitoring.
+            # Only identity triples leave the fixture plugin; no transcript export.
             sid = starts[0][0]
-            exported = subprocess.run([EXE,"export",sid],capture_output=True,
-                                      timeout=30, **options)
-            self.assertEqual(exported.returncode,0,"Fixture export failed")
-            native = json.loads(exported.stdout)
-            self.assertEqual(native["info"]["id"],sid)
-            messages = {item["info"]["id"]:item["info"] for item in native["messages"]}
+            required = set().union(*assistants.values())
+            self.assertTrue(all(assistants.values()),"No assistant IDs in watch")
+            evidence = root/"identities.jsonl"
+            deadline = time.monotonic()+10
+            while True:
+                triples = {}
+                if evidence.exists():
+                    for line in evidence.read_text(encoding="utf-8").splitlines():
+                        entry = json.loads(line)
+                        self.assertEqual(set(entry),{"session","assistant","parent"})
+                        triples.setdefault((entry["session"],entry["assistant"]),set()).add(entry["parent"])
+                if required.issubset(triples):
+                    break
+                self.assertLess(time.monotonic(),deadline,"Scoped SDK identity lookup missing")
+                time.sleep(0.1)
             parents = {}
             for request in requests:
-                self.assertTrue(assistants[request],"No assistant IDs in watch")
                 resolved = set()
-                for session_id, message_id in assistants[request]:
-                    self.assertEqual(session_id,sid)
-                    info = messages[message_id]
-                    self.assertEqual(info["role"],"assistant")
-                    self.assertEqual(info["sessionID"],sid)
-                    parent = messages[info["parentID"]]
-                    self.assertEqual(parent["role"],"user")
-                    self.assertEqual(parent["sessionID"],sid)
-                    resolved.add((sid,parent["id"]))
+                for key in assistants[request]:
+                    self.assertEqual(key[0],sid)
+                    self.assertEqual(len(triples[key]),1)
+                    resolved.add((sid,next(iter(triples[key]))))
                 self.assertEqual(len(resolved),1)
                 parents[request] = resolved
             self.assertEqual(parents,{r:{identity} for r,identity in zip(requests,starts)})
-            print("Two request-scoped assistant IDs resolve to exact native hook parent identities")
+            print("Two request-scoped assistant IDs resolve through native SDK message lookup")
         finally:
             if created:
                 invoke("sessions","close",name)

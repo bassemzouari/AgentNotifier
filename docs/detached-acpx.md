@@ -411,3 +411,16 @@ transcripts in memory and is not an approved production monitoring mechanism.
 Production requires a supported scoped message lookup, validation of the
 native instance and a durable request-ownership contract. No suppression
 behavior changes are included.
+
+### Scoped native lookup acceptance
+
+The persistent fixture subsequently passed in 63.576 seconds with the
+full-session export removed. An independent test-only OpenCode plugin
+used its supplied client.session.message API to retrieve the individual
+assistant and parent records and validate their IDs, roles and session.
+Only session/assistant/parent identity triples left that observer; the SDK
+responses themselves can contain message content in memory. Both ACPX
+requests resolved to their independently captured native hook identities.
+The production adapter is unchanged. This verifies the scoped lookup
+mechanism, not exclusive request ownership, adversarial concurrency,
+replay handling or durable suppression. Those remain separate gates.
