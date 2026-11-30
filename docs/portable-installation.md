@@ -120,6 +120,59 @@ to a separate location; do not remove shared roots such as ~/.agents or
 unrelated directories. Full removal of the Windows sender registration is not
 implemented. Preserve Windows notification preferences and history by default.
 
+### Coordinated decommissioning and recovery checklist
+
+This is a reversible operator procedure, not an atomic uninstall command.
+Use a trusted source checkout or extracted distribution outside the runtime
+being archived. Use the same Windows account and original Python installation.
+Keep a protected, separately backed-up evidence directory outside both the
+original and archived runtime paths. Do not use the shared or migrated
+production installation.
+
+1. Run `decommission-plan`; record the original root, active version and
+   generation, the exact installation transactions, and which integrations
+   were originally enabled. Back up the installation and external transaction
+   records. Stop new submissions and prevent unrelated applications from
+   changing the reviewed configuration. Do not stop unrelated agents.
+2. If the known recovery task belongs to this installation, pause it using
+   the reviewed pause fingerprint. Verify no running or queued instances.
+   Otherwise establish that it is absent or unrelated; an unavailable query
+   alone is insufficient. Let existing monitored work settle independently.
+3. Roll back only the recorded installation hook transactions, or use
+   selective detachment where applicable. Record detachment transaction IDs
+   and preserve their backups. Refuse unknown, modified or foreign hooks.
+4. Disable the owned dedicated sender, if enabled. Verify all pinned
+   processes, unsettled database records and external references. Never
+   equate a disabled sender with process quiescence.
+5. Remove the verified disabled recovery registration, if applicable, using
+   its own remove-plan fingerprint and external scheduler receipt. Retire
+   owned sender registration using its separate retire-plan fingerprint and
+   external sender receipt. Do not reuse one receipt for the other operation.
+6. Re-run the decommission inventory. Resolve remaining blockers. Review the
+   archive plan and record its generation and tree fingerprint externally.
+   For a retired sender supply `--sender-receipt PATH` to both the plan and
+   execution. Confirm quiescence only after the manual checks are complete.
+7. Execute the archive operation once. Verify the original path is absent,
+   the archive sibling exists, and retain all external receipts and backups.
+   Do not delete the archive or automatically clean up external records.
+
+For recovery, restore the directory first using its original root, generation
+and archive fingerprint. Confirm the original path and runtime integrity.
+Restore the sender ownership and disabled scheduler registration separately
+using their original receipts and fingerprints. Review/reapply native hooks
+or reverse a recorded selective-detachment transaction only where current
+configuration still matches. Enable the sender and resume the scheduler only
+if they were originally enabled and the operator has verified readiness.
+Resume agent submissions last.
+
+If interrupted, stop and inspect the actual state of each subsystem, the
+original and archive paths, transaction backups and receipts. A receipt can
+exist even when the mutation failed; it is not proof of completion. Re-plan
+from the observed state; never blindly replay a mutation or overwrite an
+existing path/receipt. No automatic compensation across registry, scheduler,
+filesystem and agent configuration is provided. Each successful step must
+be verified before proceeding.
+
 ### Selective native hook detachment
 
 Exact rollback remains preferred when the configuration is unchanged. For
