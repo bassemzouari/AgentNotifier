@@ -50,6 +50,22 @@ does not grant permission. Do not use headless mode for interactive input.
 Process success is not proof of task correctness. For structured turn events
 select the corresponding event filter explicitly.
 
+For structured ACPX one-shot runs:
+
+    python bin/agent-notify.py run --agent codex --mode acpx --headless --structured --forward-output -- --auth-policy skip --deny-all --no-fs --no-terminal codex exec --file prompt.txt
+
+The wrapper selects JSON output; a redundant global `--format json` is
+accepted, but other formats are rejected before creating a task. Forwarded
+NDJSON is UTF-8 even when the inherited Windows console code page is not.
+Without `--forward-output`, raw agent stdout is not forwarded or stored.
+A disconnected output consumer does not stop protocol observation; a zero
+child exit with failed requested forwarding returns a nonzero wrapper exit.
+Inspect the final stderr receipt and `status --id TASK_ID` for the actual
+child outcome and sanitized diagnostic (stage, exception type, numeric OS
+codes only). If a monitor fails while a child is still running, its
+verified identity remains recoverable rather than being marked as a
+completed launch failure. Never automatically replay an ambiguous request.
+
 State defaults to the ignored notification-state directory relative to this
 checkout. Override it with AGENT_NOTIFIER_STATE_DIR for a separate local data
 directory. Never point development or CI at production state.

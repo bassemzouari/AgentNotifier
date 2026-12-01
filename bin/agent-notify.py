@@ -66,6 +66,10 @@ def connection():
       );
       CREATE UNIQUE INDEX IF NOT EXISTS one_active_monitor_per_process
         ON tasks(pid,creation) WHERE ended IS NULL AND pid IS NOT NULL AND creation IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS run_diagnostics(
+        task_id TEXT PRIMARY KEY, stage TEXT NOT NULL, error_type TEXT NOT NULL,
+        errno INTEGER, winerror INTEGER
+      );
       CREATE TABLE IF NOT EXISTS hook_state(
         task_id TEXT PRIMARY KEY, turn_no INTEGER NOT NULL, next_only INTEGER NOT NULL
       );
@@ -261,22 +265,69 @@ def executable_status(name):
     except FileNotFoundError:
         return "missing"
 
+class InvocationError(ValueError):
+    def __init__(self,code):
+        super().__init__(code)
+        self.code=code
+
+
+# Documented ACPX 0.23 global options with values; do not mistake an
+# option value or prompt for a subcommand when normalizing --format.
+ACPX_GLOBAL_VALUES={"--agent","--cwd","--auth-policy","--non-interactive-permissions",
+                    "--permission-policy","--policy","--format","--model","--allowed-tools",
+                    "--max-turns","--system-prompt","--append-system-prompt",
+                    "--prompt-retries","--timeout","--ttl","--mcp-config"}
+
+
+def validated_acpx_args(a):
+    args=list(a.args)
+    if args[:1]==["--"]: args=args[1:]
+    if "--no-wait" in args:
+        raise InvocationError("no_wait_unsupported")
+    if not a.structured:
+        return args
+    normalized=[]
+    i=0
+    while i<len(args):
+        arg=args[i]
+        if arg==a.agent:
+            if args[i+1:i+2] not in (["exec"],["prompt"]):
+                raise InvocationError("structured_requires_matching_exec_or_prompt")
+            # Global output options must precede the explicit subcommand.
+            if any(x=="--format" or x.startswith("--format=") for x in args[i+2:]):
+                raise InvocationError("structured_format_after_subcommand")
+            return ["--format","json",*normalized,*args[i:]]
+        name,sep,value=arg.partition("=")
+        if name in ACPX_GLOBAL_VALUES:
+            if not sep:
+                if i+1>=len(args) or args[i+1].startswith("--"):
+                    raise InvocationError("missing_global_option_value")
+                value=args[i+1]
+            width=1 if sep else 2
+            if name=="--format":
+                if value!="json":
+                    raise InvocationError("structured_format_conflict")
+                # An explicit compatible JSON format is redundant, not an error.
+            else:
+                normalized.extend(args[i:i+width])
+            i+=width
+        elif arg.startswith("-"):
+            normalized.append(arg)
+            i+=1
+        else:
+            break
+    raise InvocationError("structured_requires_matching_exec_or_prompt")
+
+
 def command(a,tid):
     args = a.args
     if args and args[0] == "--":
         args = args[1:]
     if a.mode == "acpx":
-        if "--no-wait" in args:
-            raise ValueError("Queue acknowledgement is not a completed task; --no-wait unsupported")
+        args=validated_acpx_args(a)
         entry = Path(exe("acpx.cmd")).parent/"node_modules/acpx/dist/cli.js"
         if not entry.is_file():
             raise FileNotFoundError("Installed ACPX entry point")
-        if a.structured:
-            if any(x=="--format" or x.startswith("--format=") for x in args):
-                raise ValueError("Structured mode controls ACPX output format")
-            if a.agent not in args or not any(x in args for x in ("exec","prompt")):
-                raise ValueError("Structured ACPX requires an explicit matching exec/prompt")
-            args = ["--format","json",*args]
         return [exe("node.exe"),str(entry),*args]
     if a.agent == "codex":
         entry = Path(exe("codex.cmd")).parent/"node_modules/@openai/codex/bin/codex.js"
@@ -318,13 +369,45 @@ def classify(mode, code):
     # Other nonzero results are deliberately not guessed to be cancellation/auth.
     return "process_failed"
 
+def run_diagnostic(tid,stage,exc):
+    # No raw exception messages, filenames, arguments or output are retained.
+    data={"stage":stage,"error_type":type(exc).__name__,
+          "errno":getattr(exc,"errno",None),"winerror":getattr(exc,"winerror",None)}
+    try:
+        with connection() as db:
+            db.execute("INSERT OR REPLACE INTO run_diagnostics VALUES(?,?,?,?,?)",
+                       (tid,data["stage"],data["error_type"],data["errno"],data["winerror"]))
+    except (OSError,sqlite3.Error):
+        data["diagnostic_persistence_failed"]=True
+    return data
+
+
+def forward_structured_line(line):
+    stream=sys.stdout
+    if hasattr(stream,"buffer"):
+        stream.buffer.write(line.encode("utf-8"))
+        stream.buffer.flush()
+    else:
+        stream.write(line)
+        stream.flush()
+
+
 def structured_result(p,a,tid):
     prompt_ids=set()
     terminal=None
+    forwarding_failed=False
     for line in p.stdout:
-        if a.forward_output:
-            sys.stdout.write(line)
-            sys.stdout.flush()
+        if a.forward_output and not forwarding_failed:
+            try:
+                forward_structured_line(line)
+            except (OSError,ValueError) as exc:
+                # Keep draining the child stream after a consumer failure.
+                forwarding_failed=True
+                data=run_diagnostic(tid,"forward_output",exc)
+                try:
+                    emit({"task_id":tid,"event":"output_forwarding_failed",**data},sys.stderr)
+                except (OSError,ValueError):
+                    pass  # The consumer may have disconnected both streams.
         try:
             x=json.loads(line)
         except (ValueError,TypeError):
@@ -356,7 +439,7 @@ def structured_result(p,a,tid):
                   "turn.failed":"turn_failed"}.get(x.get("type")) if isinstance(x.get("type"),str) else None
         if kind:
             event(tid,kind,final=False)
-    return p.wait(),terminal
+    return p.wait(),terminal,forwarding_failed
 
 def hook(a):
     # Fail open: notification hooks cannot change agent decisions or permissions.
@@ -472,42 +555,72 @@ def run(a):
         raise ValueError("Next-turn mode requires --turn-hooks; one-shot tasks already scope to one command")
     if a.turn_hooks and a.events==DEFAULT_EVENTS:
         a.events="turn_completed,turn_failed,permission_required,user_input_required,authentication_required,process_failed,infrastructure_failure,monitor_interrupted"
+    if a.mode=="acpx":
+        validated_acpx_args(a)
     scoped=one_shot_owner(a)
     tid = new_task(a,a.mode,scoped=scoped)
     emit({"task_id":tid,"event":"registered"},sys.stderr)
+    p=None
+    identity_recorded=False
+    stage="resolve_command"
     try:
         cmd = command(a,tid)
         env=observer_environment(tid if scoped else None,a.notify)
         if a.turn_hooks:
             env["AGENT_NOTIFY_TASK_ID"]=tid
+        stage="spawn"
         p = subprocess.Popen(cmd,cwd=a.cwd,shell=False,
                              stdin=subprocess.DEVNULL if a.headless else None,
                              stdout=subprocess.PIPE if a.structured else None,
                              text=a.structured,encoding="utf-8" if a.structured else None,
                              errors="replace" if a.structured else None,env=env)
         # Popen retains a process handle; process can exit before identity lookup.
+        stage="record_identity"
         try:
             with Handle(p.pid) as h:
                 mark_running(tid,p.pid,h.creation)
+                identity_recorded=True
         except OSError:
             # Already-exited child: Popen still retains its exit status.
             if p.poll() is None:
                 raise
+        stage="monitor"
         if a.structured:
-            code,terminal=structured_result(p,a,tid)
+            code,terminal,failed_forwarding=structured_result(p,a,tid)
         else:
-            code,terminal=p.wait(),None
+            code,terminal,failed_forwarding=p.wait(),None,False
         state=classify(a.mode,code) if a.mode=="acpx" and code==3 else (terminal or classify(a.mode,code))
+        stage="finalize"
         event(tid,state,code)
-        emit({"task_id":tid,"exit_code":code,"state":state},sys.stderr)
-        return code
+        emit({"task_id":tid,"exit_code":code,"state":state,
+              "output_forwarding_failed":failed_forwarding},sys.stderr)
+        return code or int(failed_forwarding)
     except KeyboardInterrupt:
-        event(tid,"monitor_interrupted")
+        live=p is not None and p.poll() is None
+        run_diagnostic(tid,stage,KeyboardInterrupt())
+        event(tid,"monitor_interrupted",final=not live,
+              key="monitor_interrupted:run" if live else None)
+        emit({"task_id":tid,"state":"monitor_interrupted","child_pid":p.pid if p is not None else None,
+              "child_running":live,"recoverable_identity":live and identity_recorded,
+              "retry_automatically":False},sys.stderr)
         return 130
-    except (OSError,ValueError):
-        event(tid,"infrastructure_failure")
-        emit({"task_id":tid,"state":"infrastructure_failure"},sys.stderr)
+    except (OSError,ValueError,sqlite3.Error) as exc:
+        # Never settle a still-running child as a completed launch failure.
+        live=p is not None and p.poll() is None
+        recoverable=live and identity_recorded
+        state="monitor_interrupted" if live else "infrastructure_failure"
+        try:
+            data=run_diagnostic(tid,stage,exc)
+            event(tid,state,final=not live,key="monitor_interrupted:run" if live else None)
+        except (OSError,ValueError,sqlite3.Error):
+            data={"stage":stage,"error_type":type(exc).__name__,"diagnostic_persistence_failed":True}
+        emit({"task_id":tid,"state":state,"child_pid":p.pid if p is not None else None,
+              "child_running":live,"recoverable_identity":recoverable,
+              "retry_automatically":False,**data},sys.stderr)
         return 1
+    finally:
+        if p is not None and p.stdout is not None:
+            p.stdout.close()
 
 
 # ACPX 0.23.0 emits a record-bound request acknowledgement and a passive journal.
@@ -1340,6 +1453,8 @@ def status(a):
         result = []
         for r in rows:
             d = dict(r)
+            diagnostic=db.execute("SELECT stage,error_type,errno,winerror FROM run_diagnostics WHERE task_id=?",(r["id"],)).fetchone()
+            if diagnostic is not None: d["run_diagnostic"]=dict(diagnostic)
             if r["mode"]=="acpx-queue":
                 q=db.execute("SELECT record_id,request_id,session_name FROM queued_requests WHERE task_id=?",(r["id"],)).fetchone()
                 if q is not None: d["queue"]=dict(q)
@@ -1470,7 +1585,9 @@ def main():
         return a.fn(a) or 0
     except (OSError,ValueError,sqlite3.Error) as e:
         # Avoid echoing arbitrary user arguments or payloads.
-        emit({"error":type(e).__name__},sys.stderr)
+        data={"error":type(e).__name__}
+        if isinstance(e,InvocationError): data.update(stage="validate_arguments",reason=e.code)
+        emit(data,sys.stderr)
         return 1
 
 if __name__=="__main__":

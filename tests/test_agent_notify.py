@@ -97,6 +97,84 @@ class UnitTests(unittest.TestCase):
             row=db.execute("SELECT enabled,ended FROM tasks WHERE id=?",(tid,)).fetchone()
             self.assertEqual(row["enabled"],0)
             self.assertIsNone(row["ended"])
+    def test_structured_utf8_forwarding_on_ansi_pipe(self):
+        import io
+        raw=io.BytesIO()
+        output=io.TextIOWrapper(raw,encoding="cp1252")
+        line='{"text":"\\u6f22\\u5b57 \\U0001f600"}\\n'
+        with patch.object(m.sys,"stdout",output):
+            m.forward_structured_line(line)
+        self.assertEqual(raw.getvalue(),line.encode("utf-8"))
+        output.detach()
+
+    def test_forward_failure_drains_and_records_terminal_turn(self):
+        tid=self.task(False)
+        class Fake:
+            stdout=iter(['{"jsonrpc":"2.0","id":7,"method":"session/prompt"}',
+                         '{"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}}'])
+            def wait(self): return 0
+        with patch.object(m,"forward_structured_line",side_effect=BrokenPipeError(32,"private fixture detail")):
+            result=m.structured_result(Fake(),argparse.Namespace(mode="acpx",agent="claude",forward_output=True),tid)
+        self.assertEqual(result,(0,None,True))
+        with m.connection() as db:
+            row=dict(db.execute("SELECT * FROM run_diagnostics WHERE task_id=?",(tid,)).fetchone())
+            self.assertEqual(row["stage"],"forward_output")
+            self.assertEqual(row["error_type"],"BrokenPipeError")
+            self.assertNotIn("private fixture detail",str(row))
+            self.assertEqual(db.execute("SELECT kind FROM events WHERE task_id=?",(tid,)).fetchone()[0],"turn_completed")
+
+    def test_redundant_json_format_is_normalized(self):
+        for option in (["--format","json"],["--format=json"]):
+            a=argparse.Namespace(agent="claude",structured=True,
+                args=["--","--system-prompt","claude",*option,"--deny-all","claude","exec","--file","fixture.txt"])
+            self.assertEqual(m.validated_acpx_args(a),
+                ["--format","json","--system-prompt","claude","--deny-all","claude","exec","--file","fixture.txt"])
+
+    def test_conflict_rejected_before_registration(self):
+        a=argparse.Namespace(agent="claude",mode="acpx",cwd=self.tmp.name,notify=False,
+            events=m.DEFAULT_EVENTS,headless=True,structured=True,turn_hooks=False,next_turn=False,
+            args=["--","--format","text","claude","exec"])
+        with self.assertRaises(m.InvocationError) as ctx:
+            m.run(a)
+        self.assertEqual(ctx.exception.code,"structured_format_conflict")
+        with m.connection() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],0)
+
+    def test_launch_failure_stage_persisted_without_raw_error(self):
+        a=argparse.Namespace(agent="claude",mode="acpx",cwd=self.tmp.name,notify=False,
+            events=m.DEFAULT_EVENTS,headless=True,structured=True,turn_hooks=False,next_turn=False,
+            args=["--","claude","exec"])
+        with patch.object(m,"command",side_effect=FileNotFoundError(2,"private fixture detail")):
+            self.assertEqual(m.run(a),1)
+        with m.connection() as db:
+            row=dict(db.execute("SELECT * FROM run_diagnostics").fetchone())
+            task=db.execute("SELECT state,pid FROM tasks").fetchone()
+            self.assertEqual(row["stage"],"resolve_command")
+            self.assertEqual(row["errno"],2)
+            self.assertEqual(task["state"],"infrastructure_failure")
+            self.assertIsNone(task["pid"])
+            self.assertNotIn("private fixture detail",str(row))
+
+    def test_monitor_failure_retains_running_identity(self):
+        a=argparse.Namespace(agent="claude",mode="acpx",cwd=self.tmp.name,notify=False,
+            events=m.DEFAULT_EVENTS,headless=True,structured=True,turn_hooks=False,next_turn=False,
+            forward_output=False,args=["--","claude","exec"])
+        with patch.object(m,"command",return_value=[sys.executable,"-c","import time;time.sleep(3)"]), \
+             patch.object(m,"structured_result",side_effect=OSError(5,"private detail")):
+            self.assertEqual(m.run(a),1)
+        with m.connection() as db:
+            task=db.execute("SELECT id,pid,creation,ended FROM tasks").fetchone()
+            diagnostic=db.execute("SELECT stage FROM run_diagnostics").fetchone()
+        self.assertIsNone(task["ended"])
+        self.assertEqual(diagnostic["stage"],"monitor")
+        with m.Handle(task["pid"]) as child:
+            self.assertEqual(child.creation,task["creation"])
+            self.assertEqual(child.wait(),0)
+        # A later terminal claim is not blocked by the earlier notice.
+        self.assertTrue(m.event(task["id"],"monitor_interrupted"))
+        with m.connection() as db:
+            self.assertIsNotNone(db.execute("SELECT ended FROM tasks").fetchone()[0])
+
     def test_structured_acpx_cancelled(self):
         tid=self.task(False)
         class Fake:
@@ -104,7 +182,7 @@ class UnitTests(unittest.TestCase):
                          '{"jsonrpc":"2.0","id":7,"result":{"stopReason":"cancelled"}}'])
             def wait(self): return 0
         result=m.structured_result(Fake(),argparse.Namespace(mode="acpx",agent="claude",forward_output=False),tid)
-        self.assertEqual(result,(0,"cancelled"))
+        self.assertEqual(result,(0,"cancelled",False))
 
 class IntegrationTests(unittest.TestCase):
     def test_concurrent_muted_and_disarm(self):
