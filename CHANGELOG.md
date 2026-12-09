@@ -1,6 +1,33 @@
 # Changelog
 
-## Unreleased - portable archival
+## 0.8.0 (2026-12-09)
+
+First public release. Pre-1.0; Windows 11 x64 with Python 3.12 or later.
+
+### Added
+
+- Separate the optional ACPX execution deadline from the submission acknowledgement (120 s) and passive watcher (3600 s) timeouts. `queue` no longer passes an ACPX `--timeout` unless you set one, so requests inherit the effective ACPX configuration. If acknowledgement does not arrive within `--submit-timeout`, the task is recorded as `submission_outcome_unknown` and cannot be recovered by request ID; raise `--submit-timeout` for slow providers and never resubmit automatically.
+- Optional detached checksum signature verification for release archives (no published signatures yet).
+- Guarded, reversible lifecycle operations: sender retirement and restore, recovery task pause/resume and registration archive/restore, selective detachment of shared native hooks, and receipt-gated archive and restore of portable installations.
+- Scoped OpenCode native lifecycle observation.
+
+### Fixed
+
+- Validate ACPX launch arguments before creating a task. A redundant global `--format json` is accepted; other output formats are rejected.
+- Forward structured NDJSON output as UTF-8 regardless of the Windows console code page.
+- Keep observing the agent protocol after the output consumer disconnects, and return a nonzero wrapper exit if requested forwarding failed.
+- Record sanitized launch diagnostics (stage, exception type and numeric OS codes only), and keep a still-running child recoverable when its monitor fails.
+- Preserve native ownership validation when an OpenCode owner is present but empty.
+
+### Documentation
+
+- Public README, security policy with private vulnerability reporting, supported-version policy and contributing guide.
+- Record native Codex completion acceptance, the persistent-session deduplication limit and the remaining 1.0 acceptance gates.
+
+## 0.7.0-rc.3 (2026-11-30)
+
+Private release candidate.
+
 
 - Retire and restore disabled sender ownership with a verified external receipt, retaining the Windows sender registration and its settings.
 

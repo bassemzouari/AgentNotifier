@@ -65,7 +65,7 @@ The maintainer explicitly authorized MIT licensing and confirmed redistribution
 rights. The licensed v0.7.0-rc.1 candidate includes the standard MIT text,
 Copyright (c) 2026 Bassem Zouari, SPDX license metadata and NOTICE. The
 attribution matches the recorded baseline author. Previous published assets
-are preserved. Public visibility remains separately gated.
+are preserved. Public visibility was separately reviewed for v0.8.0.
 
 ## Approval checklist
 
@@ -79,5 +79,6 @@ are preserved. Public visibility remains separately gated.
 5. Review public metadata, issues, PRs, history and distribution assets before
    separately authorizing any change in repository visibility.
 
-Owner confirmation and license choice are recorded. Public publication
-remains unauthorized.
+Owner confirmation and license choice are recorded. The owner authorized
+public publication on 2026-12-09; v0.8.0 is the first public release. See
+[public readiness](public-readiness.md) for the final review.

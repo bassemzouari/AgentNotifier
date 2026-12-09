@@ -1,81 +1,161 @@
 # AgentNotifier
 
-Local-first native Windows notifications for AI coding agents.
+Native Windows notifications for AI coding agents, kept entirely on your machine.
 
-AgentNotifier observes agent turns and process lifecycle events, delivers Windows
-notifications, and maintains a small SQLite task/event store. Substantive coding
-tasks notify by default; routine diagnostics and explicitly muted tasks do not.
-It does not change ChatGPT browser notification behavior.
+AgentNotifier tells you when a coding agent finishes, fails or stops, so you
+can leave long-running agent work unattended. It wraps agent command lines or
+receives the agents' own lifecycle hooks, records a small local SQLite
+task/event store, and shows a Windows notification. Substantive tasks notify
+by default; routine diagnostics and explicitly muted tasks do not.
 
-## Private release candidate v0.7.0-rc.3
+It has no network code, telemetry or cloud service, and it does not store
+prompt or response text.
 
-The published private prerelease is pinned to tag `v0.7.0-rc.3`.
-The development branch may contain later, unreleased changes.
+## Status
 
-This repository extracts the working local implementation into an isolated,
-version-controlled checkout. The production installation is separate. The native configuration planner, versioned runtime and guarded migration have passed fixture and production acceptance on Windows. The portable Windows x64 ZIP is the recommended clean-install distribution for this private release candidate, not a stable release. See the remaining acceptance limits. Existing managed installations can stay on the accepted runtime when payloads are unchanged.
+v0.8.0 is the first public release. It is a pre-1.0 release for Windows 11 x64.
+The wrapper, native hooks and recovery task run daily on the maintainer's
+Windows 11 workstation, and each release archive is installed and tested in a
+disposable location. Hosted CI builds and tests on Windows Server 2022 and 2025. Read [Limitations](#limitations) before relying on it.
 
-Portable installation: Windows 11 x64 and Python 3.12+ with the Windows
-.NET Framework/WinRT runtime components. Building from source additionally
-requires the Windows .NET Framework compiler and WinRT metadata. The core
-uses Python's standard library. Node.js, ACPX and agent CLIs are optional
-for their respective integrations.
+## Requirements
 
-From the repository root in PowerShell:
+- Windows 11 x64 (Windows Server 2022 and 2025 pass automated tests only)
+- Python 3.12 or later (3.12 and 3.13 are tested)
+- The .NET Framework and WinRT components that ship with Windows
 
-    python scripts/build_toast.py
-    python -m unittest discover -s tests -v
-    python bin/agent-notify.py doctor
-    python bin/agent-notify.py status --active
+Basic notifications need no administrator rights, pip packages or Node.js.
+Node.js, [ACPX](docs/detached-acpx.md) and each agent's own CLI are needed
+only for the integrations that use them.
 
-Tests use temporary databases and synthetic subprocesses; they do not make AI
-requests, modify native agent configuration, or use the operational database.
-The Windows CI matrix checks compilation, tests and archive verification on
-Windows Server 2022/Python 3.12 and Windows Server 2025/Python 3.12 and 3.13.
-All three targets passed on the release-hardening development commit.
-This is not a claim of visible toast delivery on every target.
-See [security and proposed support scope](SECURITY.md).
+## Install
 
-## Use the checkout
+1. Download `AgentNotifier-0.8.0-win-x64.zip` and
+   `AgentNotifier-0.8.0-SHA256SUMS.txt` from the
+   [v0.8.0 release](https://github.com/bassemzouari/AgentNotifier/releases/tag/v0.8.0).
+2. Check the archive digest before extracting it:
 
-    python bin/agent-notify.py run --agent codex --headless -- exec "Your task"
-    python bin/agent-notify.py run --agent claude --mode acpx --headless -- claude exec "Your task"
-    python bin/agent-notify.py run --agent claude --mute --headless -- -p "Your task"
-    python bin/agent-notify.py native-status
-    python bin/agent-notify.py preference mute global
-    python bin/agent-notify.py preference unmute global
+   ```powershell
+   $expected = (Get-Content .\AgentNotifier-0.8.0-SHA256SUMS.txt).Split(' ')[0]
+   (Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.8.0-win-x64.zip).Hash -eq $expected
+   ```
 
-Use appropriate task-specific permissions and sandbox settings. The wrapper
-does not grant permission. Do not use headless mode for interactive input.
-Process success is not proof of task correctness. For structured turn events
-select the corresponding event filter explicitly.
+   This must print `True`. A matching digest detects a damaged download.
+   It does not prove who published the file; releases are not code-signed.
+3. Extract the archive into a new, empty folder. From that folder, install
+   into a new runtime directory:
 
-State defaults to the ignored notification-state directory relative to this
-checkout. Override it with AGENT_NOTIFIER_STATE_DIR for a separate local data
-directory. Never point development or CI at production state.
+   ```powershell
+   $runtime = "$env:LOCALAPPDATA\AgentNotifier"
+   python scripts/portable_install.py --root $runtime plan
+   python scripts/portable_install.py --root $runtime install
+   python "$runtime\bin\agent-notify.py" doctor
+   ```
 
-For detached ACPX submissions and recovery, see [queue monitoring](docs/detached-acpx.md).
+   `plan` verifies the payload and changes nothing. `install` refuses to
+   overwrite an existing directory. Neither changes hooks, the registry, PATH,
+   scheduled tasks or services.
 
-See [architecture](docs/architecture.md), [acceptance](docs/acceptance.md),
-[development roadmap](docs/roadmap.md), and [security](SECURITY.md).
+Upgrades, rollback and decommissioning are covered in
+[portable installation](docs/portable-installation.md).
 
-Native hooks can be planned and configured with the explicit-target tool
-described in [native configuration](docs/native-configuration.md). Cloning,
-building, or testing never applies them. Do not configure a second observer
-for the same production agent.
+## Use
 
-For isolated, versioned staging, activation and rollback, see [versioned runtime management](docs/versioned-runtime.md). This does not migrate an existing production installation.
+Wrap a one-shot agent command to get a notification when it ends:
 
-For guarded adoption of an existing legacy installation, see [legacy migration](docs/legacy-migration.md). Use the documented quiescent or verified observer-compatible mode as appropriate.
+```powershell
+$n = "$env:LOCALAPPDATA\AgentNotifier\bin\agent-notify.py"
+python $n run --agent claude --headless -- -p "Summarize the open TODOs"
+python $n run --agent codex --headless -- exec "Run the test suite and fix failures"
+python $n status --active
+```
 
-For the optional dedicated Windows sender, see [toast identity](docs/toast-identity.md).
+Add `--mute` to silence one run, or use `preference mute global` and
+`preference unmute global` for all of them. The wrapper grants no permissions:
+keep using each agent's own permission and sandbox settings. `--headless`
+closes standard input, so use it only for non-interactive commands.
 
-For the prebuilt portable ZIP, clean installation and staged upgrades, see [portable installation](docs/portable-installation.md).
+To be notified about agent sessions you start yourself, install the native
+hooks from the extracted folder. `plan` shows the exact change; `apply`
+records a transaction you can roll back:
 
-Maintainers: see docs/public-readiness.md in the source checkout.
+```powershell
+python scripts/configure_native.py plan --home "$HOME" --runtime $runtime --agent claude
+python scripts/configure_native.py apply --home "$HOME" --runtime $runtime --agent claude
+```
+
+Configure only one observer per agent. See
+[native configuration](docs/native-configuration.md) for Codex, Copilot CLI,
+OpenCode and Antigravity, and [detached ACPX](docs/detached-acpx.md) for
+queued, long-running ACPX requests with exact-request recovery.
+
+## Integrations
+
+| Agent | Wrapper | Native hooks | Verified on Windows 11 |
+| --- | --- | --- | --- |
+| Claude Code | Direct and ACPX | Yes | Completion; detached ACPX queue and recovery |
+| Codex CLI | Direct and ACPX | Yes | Completion and failure; hooks need Codex's own trust approval |
+| GitHub Copilot CLI | Direct | Yes | Completion |
+| OpenCode | Direct | Yes (plugin template) | Completion |
+| Antigravity | Direct | Yes | Terminal stop |
+
+"Verified" means a real authenticated run produced the notification in
+Windows notification history. Agent CLIs change often; other versions may
+need fixes.
+
+## Limitations
+
+- Windows only. There are no macOS, Linux or ARM64 builds.
+- Notifications use the Windows PowerShell sender identity by default. An
+  optional [dedicated sender](docs/toast-identity.md) is available.
+- Delivery is at most once, not exactly once. A crash can lose a notification
+  or leave its outcome ambiguous; AgentNotifier never replays prompts to
+  recover.
+- Duplicate suppression between the wrapper and a long-lived persistent ACPX
+  session is not supported.
+- Banner appearance, clicking the notification's settings action, and
+  recovery after logon or reboot have not been formally accepted.
+- Releases are verified by SHA-256 only and are not code-signed.
+
+See the [acceptance record](docs/acceptance.md) and the
+[1.0 acceptance gates](docs/stable-acceptance-gates.md) for details.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Portable installation, upgrade and rollback](docs/portable-installation.md)
+- [Native hook configuration](docs/native-configuration.md)
+- [Detached ACPX monitoring](docs/detached-acpx.md)
+- [Dedicated notification sender](docs/toast-identity.md)
+- [Versioned runtime management](docs/versioned-runtime.md) and
+  [legacy migration](docs/legacy-migration.md)
+- [Release signatures](docs/release-signatures.md) and
+  [source provenance](docs/source-provenance.md)
+- [Changelog](CHANGELOG.md)
+
+## Development
+
+From a clone, in PowerShell:
+
+```powershell
+python scripts/build_toast.py
+python -m unittest discover -s tests -v
+python bin/agent-notify.py doctor
+```
+
+Building the helper needs the .NET Framework C# compiler and WinRT metadata
+that ship with Windows. Tests use temporary databases and synthetic processes;
+they make no AI requests and do not modify agent configuration. Run state
+defaults to the ignored `notification-state` folder; set
+`AGENT_NOTIFIER_STATE_DIR` to use another one. See
+[CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Security
+
+Report vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## License
 
-AgentNotifier is licensed under [MIT](LICENSE). Copyright (c) 2026 Bassem Zouari.
-See [NOTICE](NOTICE) for provenance and external integration information.
-The repository remains private; the license decision is not a public launch.
+[MIT](LICENSE). Copyright (c) 2026 Bassem Zouari. See [NOTICE](NOTICE).
+Product names identify integrations and do not imply endorsement or
+affiliation.
