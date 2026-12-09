@@ -1,7 +1,8 @@
 # Stable release acceptance gates
 
-Status as of 2026-11-30: private development; workstation acceptance
-observed on installed runtime 0.7.1-dev.6 (generation 33).
+Status as of 2026-12-09: v0.8.0 is publicly released as a pre-1.0 version.
+These gates remain the conditions for a stable 1.0 release. Workstation
+acceptance below was observed on installed runtime 0.7.1-dev.6 (generation 33).
 This is an evidence and decision checklist, not authorization to deploy,
 publish, provision credentials, change the scheduler, or interrupt Windows.
 
@@ -32,8 +33,8 @@ publish, provision credentials, change the scheduler, or interrupt Windows.
 | Reboot recovery | New boot boundary, fresh logon-triggered invocation, isolated known orphan recovered exactly once without prompt replay; preserved state | Explicit maintenance window and recovery plan; prefer disposable Windows environment |
 | Codex native completion (accepted on workstation) | Official client trust accepted; authenticated synthetic turn produced exactly one history-confirmed completion | Repeat for other supported versions or materially changed hook definitions; permission and interrupt behavior remain unaccepted |
 | Signing | Independently trusted publisher public key and verified signature on exact release artifact; documented key custody, revocation and rotation | Owner-approved signing policy and secure key provisioning |
-| Support and distribution | Explicit supported OS, Python and agent versions, reporting channel, update and rollback policy | Maintainer decision |
-| Public release | Final exact-tag privacy, provenance, license, CI and artifact review; explicit publication approval | All required gates within approved scope |
+| Support and distribution (decided for 0.8.x) | Explicit supported OS, Python and agent versions, reporting channel, update and rollback policy | Recorded in SECURITY.md and README.md; revisit for 1.0 |
+| Public release (done for v0.8.0) | Final exact-tag privacy, provenance, license, CI and artifact review; explicit publication approval | See [public readiness](public-readiness.md) |
 
 ## Workstation acceptance update (2026-11-30)
 

@@ -1,8 +1,33 @@
 # Public release readiness
 
-Status: private development. The owner confirmed redistribution rights and
-authorized MIT licensing on 2026-11-29. No public release is authorized.
-Review against the exact proposed public tag.
+Status: v0.8.0 is the first public release. The owner confirmed
+redistribution rights and authorized MIT licensing on 2026-11-29, and
+authorized public publication on 2026-12-09 subject to the security, privacy,
+licensing and qualification review below. Earlier sections are retained as
+historical evidence for the private release candidates.
+
+## v0.8.0 public release review (2026-12-09)
+
+- Privacy: a pattern scan of all 522 objects reachable from every remote
+  branch and tag, plus the 20 new objects in the release branch, found no
+  private workstation paths, account or host names, personal email addresses,
+  network addresses or credentials. Commit authors and committers use GitHub
+  noreply addresses. 40 issues and pull requests, their comments, 5 release
+  descriptions and all 4 published release ZIPs (including the compiled
+  helper) were scanned with the same result.
+- Secrets: Gitleaks 8.30.1 over all refs reported no leaks. actionlint and
+  zizmor reported no findings for the CI workflow.
+- Dependencies: Python standard library only; no network code in the runtime.
+- License: MIT with NOTICE; provenance as recorded in
+  [source provenance](source-provenance.md). No new third-party material.
+- Support policy and private vulnerability reporting: defined in SECURITY.md.
+- Qualification: local Windows 11 test suite, three-target hosted CI on the
+  exact release commit, release archive build and independent verification,
+  and a disposable installation from the published archive.
+  Results are recorded in the GitHub release notes.
+- Not claimed: code signing, banner/action acceptance, logon/reboot
+  recovery and persistent cross-source deduplication. These remain
+  [1.0 gates](stable-acceptance-gates.md).
 
 ## Evidence at the v0.6.0-rc.1 baseline
 
