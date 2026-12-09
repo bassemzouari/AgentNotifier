@@ -129,7 +129,7 @@ class QueueTests(unittest.TestCase):
         prompt=self.root/"prompt.txt"
         prompt.write_text("private fixture")
         a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.DEFAULT_EVENTS,
-                              session="fixture-session",record=RECORD,file=str(prompt),watch_timeout=5,
+                              session="fixture-session",record=RECORD,file=str(prompt),watch_timeout=5,submit_timeout=120,
                               timeout=5,auth_policy="fail",permission_policy=None)
         with patch.object(m,"acpx_queue_command",return_value=["node","acpx","--cwd",str(self.root)]), \
              patch.object(m.subprocess,"run",side_effect=subprocess.TimeoutExpired([],15)) as run:
@@ -143,7 +143,7 @@ class QueueTests(unittest.TestCase):
         prompt=self.root/"prompt.txt"
         prompt.write_text("private fixture")
         a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.DEFAULT_EVENTS,
-                              session="fixture-session",record=RECORD,file=str(prompt),watch_timeout=5,
+                              session="fixture-session",record=RECORD,file=str(prompt),watch_timeout=5,submit_timeout=120,
                               timeout=5,auth_policy="fail",permission_policy=None)
         side=[subprocess.CompletedProcess([],0,RECORD+"\n",""),
               subprocess.CompletedProcess([],1,"","")]
@@ -160,7 +160,7 @@ class QueueTests(unittest.TestCase):
         prompt=self.root/"prompt.txt"
         prompt.write_text("private fixture")
         a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.DEFAULT_EVENTS,
-                              session="fixture-session",record=RECORD,file=str(prompt),watch_timeout=5,
+                              session="fixture-session",record=RECORD,file=str(prompt),watch_timeout=5,submit_timeout=120,
                               timeout=9,auth_policy="fail",permission_policy=None)
         ack=json.dumps({"action":"prompt_queued","acpxRecordId":RECORD,"requestId":REQUEST})
         side=[subprocess.CompletedProcess([],0,RECORD+"\n",""),subprocess.CompletedProcess([],0,ack,"")]
@@ -170,7 +170,7 @@ class QueueTests(unittest.TestCase):
              patch.object(m,"queue_save_ack",side_effect=sqlite3.OperationalError("fixture")), \
              patch.object(m.subprocess,"Popen") as spawn, patch.object(m,"emit",side_effect=lambda value,*args: output.append(value)):
             self.assertEqual(m.queue_register(a),1)
-            self.assertEqual(run.call_args_list[1].kwargs["timeout"],69)
+            self.assertEqual(run.call_args_list[1].kwargs["timeout"],120)
             spawn.assert_not_called()
         receipt=next(v for v in output if v.get("state")=="acknowledged_persistence_failed")
         self.assertEqual(receipt["record_id"],RECORD)
@@ -186,6 +186,48 @@ class QueueTests(unittest.TestCase):
         with patch.object(m,"acpx_queue_command",return_value=[sys.executable,"-c",code]):
             self.assertEqual(m.queue_watch(argparse.Namespace(id=tid,watch_timeout=5)),0)
         self.assertEqual(self.row(tid)["state"],"turn_completed")
+
+    def test_optional_execution_deadline_and_independent_ack_wait(self):
+        prompt=self.root/"prompt.txt"
+        prompt.write_text("synthetic fixture")
+        ack=json.dumps({"action":"prompt_queued","acpxRecordId":RECORD,"requestId":REQUEST})
+        for execution_timeout in (None, 900):
+            with self.subTest(execution_timeout=execution_timeout):
+                a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,
+                    events=m.DEFAULT_EVENTS,session="fixture-session",record=RECORD,file=str(prompt),
+                    watch_timeout=5,submit_timeout=37,timeout=execution_timeout,
+                    auth_policy="fail",permission_policy=None)
+                side=[subprocess.CompletedProcess([],0,RECORD+"\n",""),
+                      subprocess.CompletedProcess([],0,ack,"")]
+                with patch.object(m,"acpx_queue_command",return_value=["node","acpx","--cwd",str(self.root)]), \
+                     patch.object(m.subprocess,"run",side_effect=side) as run, \
+                     patch.object(m.subprocess,"Popen") as spawn, \
+                     patch.object(m,"queue_save_ack"):
+                    spawn.return_value.pid=12345
+                    self.assertEqual(m.queue_register(a),0)
+                    cmd=run.call_args_list[1].args[0]
+                    self.assertEqual(run.call_args_list[1].kwargs["timeout"],37)
+                    self.assertIn("--no-wait",cmd)
+                    if execution_timeout is None:
+                        self.assertNotIn("--timeout",cmd)
+                    else:
+                        self.assertEqual(cmd[cmd.index("--timeout")+1],"900")
+                    spawn.assert_called_once()
+
+    def test_invalid_deadlines_refused_before_submission(self):
+        prompt=self.root/"prompt.txt"
+        prompt.write_text("synthetic fixture")
+        for timeout,submit,watch in ((0,120,5),(-1,120,5),(86401,120,5),
+                                     (None,0,5),(None,86401,5),(None,120,0)):
+            with self.subTest(timeout=timeout,submit=submit,watch=watch):
+                a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,
+                    events=m.DEFAULT_EVENTS,session="fixture-session",record=RECORD,file=str(prompt),
+                    watch_timeout=watch,submit_timeout=submit,timeout=timeout,
+                    auth_policy="fail",permission_policy=None)
+                with patch.object(m.subprocess,"run") as run:
+                    with self.assertRaises(ValueError):
+                        m.queue_register(a)
+                    run.assert_not_called()
 
     def test_unacknowledged_task_cannot_be_claimed(self):
         a=argparse.Namespace(agent="claude",cwd=str(self.root),notify=False,events=m.QUEUE_EVENTS)
