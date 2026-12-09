@@ -202,3 +202,12 @@ Required before private distribution: exact candidate commit CI, clean
 source-derived archive and verification, isolated extracted-archive testing,
 and accurate compatibility claims. The outstanding interactive Windows,
 provider authentication, signing and public review gates remain in force.
+
+## Workstation acceptance update (2026-11-30)
+
+Native Codex 0.172.0 authenticated one-shot completion passed after official
+owner hook approval on installed runtime 0.7.1-dev.6. The exact native
+session correlated to one history-confirmed completion. Visual banners,
+button interaction, interactive permission/cancellation events and actual
+logon/reboot recovery remain unaccepted. See [stable acceptance gates](stable-acceptance-gates.md)
+for the controlled observations and their limits.
