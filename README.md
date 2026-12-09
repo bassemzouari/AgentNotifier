@@ -36,11 +36,11 @@ only for the integrations that use them.
 2. Check the archive digest before extracting it:
 
    ```powershell
-   (Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.8.0-win-x64.zip).Hash
-   Get-Content .\AgentNotifier-0.8.0-SHA256SUMS.txt
+   $expected = (Get-Content .\AgentNotifier-0.8.0-SHA256SUMS.txt).Split(' ')[0]
+   (Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.8.0-win-x64.zip).Hash -eq $expected
    ```
 
-   The two values must match. A matching digest detects a damaged download.
+   This must print `True`. A matching digest detects a damaged download.
    It does not prove who published the file; releases are not code-signed.
 3. Extract the archive into a new, empty folder. From that folder, install
    into a new runtime directory:

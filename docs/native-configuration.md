@@ -10,9 +10,11 @@ computer-use notification command.
 Build the intended runtime first. Use a stable absolute runtime directory
 containing bin/agent-notify.py, bin/agent_notify_native.py and bin/agent-toast.exe.
 Select the agents explicitly and supply the intended home directory.
+In the examples, `$runtime` is that directory, for example
+`$runtime = "$env:LOCALAPPDATA\AgentNotifier"` for a portable installation.
 
 ```powershell
-python scripts/configure_native.py plan --home $HOME --runtime "$HOME\.agents" --agent claude --agent codex
+python scripts/configure_native.py plan --home $HOME --runtime $runtime --agent claude --agent codex
 ```
 
 Plan is read-only and returns create/update/unchanged classifications, not
@@ -29,7 +31,7 @@ requirements. Close affected sessions normally before changing configuration;
 do not interrupt unrelated work. Do not create a second notification observer.
 
 ```powershell
-python scripts/configure_native.py apply --home $HOME --runtime "$HOME\.agents" --agent claude --agent codex
+python scripts/configure_native.py apply --home $HOME --runtime $runtime --agent claude --agent codex
 python scripts/configure_native.py rollback --home $HOME --transaction TRANSACTION_ID
 ```
 

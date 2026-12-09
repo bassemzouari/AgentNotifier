@@ -7,7 +7,7 @@ journal watcher. It is not a general-purpose background job scheduler.
 
 PowerShell example (from an existing authorized named ACPX session):
 
-    $n = "$HOME\.agents\bin\agent-notify.py"
+    $n = "$runtime\bin\agent-notify.py"   # $runtime: your installation root
     $project = 'E:\path\to\project'
     $session = 'my-session'
     $record = acpx.cmd --cwd $project --format quiet claude sessions show $session
@@ -164,7 +164,7 @@ not universal agent success or confirmation that no unresolved tasks exist.
 After deployment, generate a proposed Task Scheduler definition using the
 repository script and the stable runtime root:
 
-    python scripts/plan_recovery_task.py --root "$HOME\.agents" --xml
+    python scripts/plan_recovery_task.py --root $runtime --xml
 
 This is planning only. No task is registered. The proposed AgentNotifier-Recovery
 runs as the current personal Windows user with InteractiveToken and

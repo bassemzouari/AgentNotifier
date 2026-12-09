@@ -15,16 +15,18 @@ historical evidence for the private release candidates.
   noreply addresses. 40 issues and pull requests, their comments, 5 release
   descriptions and all 4 published release ZIPs (including the compiled
   helper) were scanned with the same result.
-- Secrets: Gitleaks 8.30.1 over all refs reported no leaks. actionlint and
+- Secrets: Gitleaks 8.30.1 over all local and remote refs reported no leaks. actionlint and
   zizmor reported no findings for the CI workflow.
 - Dependencies: Python standard library only; no network code in the runtime.
 - License: MIT with NOTICE; provenance as recorded in
   [source provenance](source-provenance.md). No new third-party material.
 - Support policy and private vulnerability reporting: defined in SECURITY.md.
-- Qualification: local Windows 11 test suite, three-target hosted CI on the
-  exact release commit, release archive build and independent verification,
-  and a disposable installation from the published archive.
-  Results are recorded in the GitHub release notes.
+- Qualification before tagging: local Windows 11 test suite (234 tests,
+  4 skipped), three-target hosted CI on the release pull request, release
+  archive build with independent verification against Git, and a disposable
+  installation from that archive. Required at release: CI on the merged
+  commit, an archive built from the tagged commit, and redownload
+  verification of the uploaded assets. The release notes record the results.
 - Not claimed: code signing, banner/action acceptance, logon/reboot
   recovery and persistent cross-source deduplication. These remain
   [1.0 gates](stable-acceptance-gates.md).

@@ -6,7 +6,7 @@ First public release. Pre-1.0; Windows 11 x64 with Python 3.12 or later.
 
 ### Added
 
-- Separate the optional ACPX execution deadline from the submission acknowledgement (120 s) and passive watcher (3600 s) timeouts. `queue` no longer passes an ACPX `--timeout` unless you set one, so requests inherit the effective ACPX configuration.
+- Separate the optional ACPX execution deadline from the submission acknowledgement (120 s) and passive watcher (3600 s) timeouts. `queue` no longer passes an ACPX `--timeout` unless you set one, so requests inherit the effective ACPX configuration. If acknowledgement does not arrive within `--submit-timeout`, the task is recorded as `submission_outcome_unknown` and cannot be recovered by request ID; raise `--submit-timeout` for slow providers and never resubmit automatically.
 - Optional detached checksum signature verification for release archives (no published signatures yet).
 - Guarded, reversible lifecycle operations: sender retirement and restore, recovery task pause/resume and registration archive/restore, selective detachment of shared native hooks, and receipt-gated archive and restore of portable installations.
 - Scoped OpenCode native lifecycle observation.

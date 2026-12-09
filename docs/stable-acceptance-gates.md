@@ -34,7 +34,7 @@ publish, provision credentials, change the scheduler, or interrupt Windows.
 | Codex native completion (accepted on workstation) | Official client trust accepted; authenticated synthetic turn produced exactly one history-confirmed completion | Repeat for other supported versions or materially changed hook definitions; permission and interrupt behavior remain unaccepted |
 | Signing | Independently trusted publisher public key and verified signature on exact release artifact; documented key custody, revocation and rotation | Owner-approved signing policy and secure key provisioning |
 | Support and distribution (decided for 0.8.x) | Explicit supported OS, Python and agent versions, reporting channel, update and rollback policy | Recorded in SECURITY.md and README.md; revisit for 1.0 |
-| Public release (done for v0.8.0) | Final exact-tag privacy, provenance, license, CI and artifact review; explicit publication approval | See [public readiness](public-readiness.md) |
+| Public release (reviewed for v0.8.0) | Final exact-tag privacy, provenance, license, CI and artifact review; explicit publication approval | See [public readiness](public-readiness.md) |
 
 ## Workstation acceptance update (2026-11-30)
 
@@ -48,15 +48,11 @@ publish, provision credentials, change the scheduler, or interrupt Windows.
   (sequence 1) and one turn_completed event, delivery history-confirmed.
   No trust override was used. This establishes one-shot completion on the
   installed runtime, not acceptance of every native hook event or IDE.
-- Anode 0.11.4 child session 2 was ready, with its lease available. The
-  same installed dedicated sender was enabled and history-readable in
-  personal session 1, but CreateToastNotifier in child session 2 failed
-  with HRESULT 0x803E0105 (notification platform unavailable). Both sessions
-  had running Windows notification user services. No fixture registration
-  or service changes were made. The child submission failed and the lease
-  was released. The underlying Windows cause remains unestablished.
-  Visual/action acceptance requires another suitable desktop or coordinated
-  user interaction; do not infer general RDP incompatibility.
+- In a secondary Windows user session, CreateToastNotifier failed with
+  HRESULT 0x803E0105 (notification platform unavailable) while the same
+  sender worked in the primary session. The cause is not established.
+  Visual/action acceptance needs an interactive desktop session; do not
+  infer general remote-session incompatibility.
 
 Do not infer a logon trigger from the task's latest exit code alone. A fresh
 cycle ID with UTC start/finish and a changed boot time establishes freshness,

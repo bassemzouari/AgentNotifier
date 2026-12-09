@@ -17,11 +17,12 @@ accepted; notification history and payload construction have been verified.
 ## Explicit opt-in
 
 After installing an accepted version with dedicated identity support, from the
-repository in PowerShell:
+repository in PowerShell, where `$runtime` is your installation root (for
+example `"$env:LOCALAPPDATA\AgentNotifier"`):
 
-    python scripts/configure_toast_identity.py --root "$HOME\.agents" plan
-    python scripts/configure_toast_identity.py --root "$HOME\.agents" enable
-    python "$HOME\.agents\bin\agent-notify.py" doctor
+    python scripts/configure_toast_identity.py --root $runtime plan
+    python scripts/configure_toast_identity.py --root $runtime enable
+    python "$runtime\bin\agent-notify.py" doctor
 
 Plan is read-only. Enable checks the verified active helper and creates only
 the dedicated HKCU registry key if absent. It refuses foreign/conflicting keys,
@@ -42,7 +43,7 @@ not guaranteed notification delivery.
 
 To return future notifications to the legacy sender:
 
-    python scripts/configure_toast_identity.py --root "$HOME\.agents" disable
+    python scripts/configure_toast_identity.py --root $runtime disable
 
 Disable removes only a recognized selection config, not the dedicated registry
 key, existing notifications, user notification preferences or SQLite history.
