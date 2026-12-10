@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Distinguish structured agent failure and unverified outcomes from a successful child exit; preserve the child status and return nonzero for confirmed or ambiguous terminal failures. Recognize correlated ACP RPC errors, Codex ACP failure metadata and legacy untagged service-error envelopes without treating tagged model JSON as an error.
+
 ## 0.8.0 (2026-12-09)
 
 First public release. Pre-1.0; Windows 11 x64 with Python 3.12 or later.

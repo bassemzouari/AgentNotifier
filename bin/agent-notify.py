@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = Path(os.environ.get("AGENT_NOTIFIER_STATE_DIR", str(ROOT / "notification-state"))).resolve()
 DB = STATE_DIR / "tasks.sqlite3"
 PROCESS_EVENTS = ("process_succeeded", "process_failed", "infrastructure_failure",
-                  "execution_timeout", "cancelled", "monitor_interrupted")
+                  "execution_timeout", "cancelled", "monitor_interrupted",
+                  "agent_failed", "agent_outcome_unknown")
 TURN_EVENTS = ("turn_completed", "turn_failed", "turn_stopped",
                "permission_required", "user_input_required", "authentication_required")
 EVENTS = PROCESS_EVENTS + TURN_EVENTS
@@ -174,6 +175,8 @@ def event(tid,kind,code=None,final=True,key=None,disable_after=False,guard=None)
         return True
     label = {"process_succeeded":"Process exited successfully",
              "process_failed":"Process failed",
+             "agent_failed":"Agent reported a terminal failure",
+             "agent_outcome_unknown":"Agent outcome unverified",
              "execution_timeout":"ACPX response timed out",
              "cancelled":"ACPX reported cancellation",
              "infrastructure_failure":"Monitoring or launch failed",
@@ -392,10 +395,51 @@ def forward_structured_line(line):
         stream.flush()
 
 
+def provider_error_envelope(text):
+    """Recognize the legacy Codex ACP untagged service-error envelope, not prose."""
+    if not isinstance(text,str) or len(text)>16384:
+        return False
+    try:
+        value=json.loads(text)
+    except (ValueError,TypeError):
+        return False
+    if not isinstance(value,dict) or value.get("type")!="error":
+        return False
+    status=value.get("status")
+    error=value.get("error")
+    return (type(status) is int and 400<=status<=599 and isinstance(error,dict)
+            and isinstance(error.get("type"),str) and bool(error["type"])
+            and isinstance(error.get("message"),str) and bool(error["message"].strip())
+            and isinstance(error.get("code"),str) and bool(error["code"]))
+
+
+def typed_session_failure(result):
+    # Codex ACP AIR extension: a terminal response may say end_turn AND
+    # carry an error. Warnings are not terminal failures.
+    obj=result
+    for key in ("_meta","jetbrains","air","sessionFailure"):
+        obj=obj.get(key) if isinstance(obj,dict) else None
+    return isinstance(obj,dict) and obj.get("severity")=="error"
+
+
+def valid_rpc_error(value):
+    return (isinstance(value,dict) and type(value.get("code")) is int
+            and isinstance(value.get("message"),str))
+
+
 def structured_result(p,a,tid):
-    prompt_ids=set()
+    prompts={}
+    other_requests={}
+    codex_adapter=False
     terminal=None
     forwarding_failed=False
+    priority={None:0,"cancelled":1,"agent_outcome_unknown":2,"agent_failed":3}
+
+    def adverse(outcome):
+        nonlocal terminal
+        if priority[outcome]>priority[terminal]:
+            terminal=outcome
+
     for line in p.stdout:
         if a.forward_output and not forwarding_failed:
             try:
@@ -417,29 +461,104 @@ def structured_result(p,a,tid):
         kind=None
         if a.mode=="acpx" and x.get("jsonrpc")=="2.0":
             ident=x.get("id")
-            if not isinstance(ident,(int,str)):
-                continue
-            if x.get("method")=="session/prompt":
-                prompt_ids.add(ident)
-            elif ident in prompt_ids and "method" not in x:
-                result=x.get("result")
-                reason=result.get("stopReason") if isinstance(result,dict) else None
-                if reason=="end_turn":
-                    kind="turn_completed"
-                elif reason=="cancelled":
-                    terminal="cancelled"
+            method=x.get("method")
+            result=x.get("result")
+            params=x.get("params")
+            valid_id=type(ident) in (int,str)
+            if method=="session/prompt" and valid_id:
+                session=params.get("sessionId") if isinstance(params,dict) else None
+                if ident in prompts:
+                    adverse("agent_outcome_unknown")
+                prompts[ident]={"session":session,"legacy_error":False,"tagged":False,
+                                "ambiguous":ident in other_requests or ident in prompts}
+            elif isinstance(method,str) and valid_id:
+                # ACPX's flattened trace does not identify request direction.
+                # Same IDs in overlapping requests cannot be reliably attributed.
+                other_requests[ident]=method if ident not in other_requests else None
+                if ident in prompts:
+                    prompts[ident]["ambiguous"]=True
+            elif method=="session/update" and codex_adapter and isinstance(params,dict):
+                session=params.get("sessionId")
+                candidates=[v for v in prompts.values() if isinstance(session,str)
+                            and v["session"]==session]
+                update=params.get("update")
+                if len(candidates)==1 and isinstance(update,dict) and update.get("sessionUpdate")=="agent_message_chunk":
+                    content=update.get("content")
+                    text=content.get("text") if isinstance(content,dict) and content.get("type")=="text" else None
+                    if isinstance(text,str) and text.strip():
+                        current=candidates[0]
+                        meta=update.get("_meta")
+                        phase_meta=meta.get("codex") if isinstance(meta,dict) else None
+                        phase=phase_meta.get("phase") if isinstance(phase_meta,dict) else None
+                        message_id=update.get("messageId")
+                        tagged=isinstance(message_id,str) and bool(message_id)
+                        if phase=="final_answer" or (phase is None and tagged):
+                            current["tagged"]=True
+                        elif not tagged and phase is None and provider_error_envelope(text):
+                            current["legacy_error"]=True
+            elif valid_id and "method" not in x:
+                observed=prompts.get(ident)
+                if observed is not None and observed["ambiguous"]:
+                    prompts.pop(ident)
+                    other_requests.pop(ident,None)
+                    adverse("agent_outcome_unknown")
                     kind="turn_stopped"
-                elif reason in ("max_tokens","max_turn_requests","refusal"):
-                    kind="turn_stopped"
-                elif "error" in x:
-                    kind="turn_failed"
-                prompt_ids.discard(ident)
+                elif observed is not None:
+                    # Reject malformed or unknown terminal frames without
+                    # consuming the request; EOF then reports uncertainty.
+                    reason=result.get("stopReason") if isinstance(result,dict) else None
+                    rpc_failure=("result" not in x and valid_rpc_error(x.get("error")))
+                    valid_result=("error" not in x and reason in (
+                        "end_turn","cancelled","max_tokens","max_turn_requests","refusal"))
+                    if rpc_failure or valid_result:
+                        prompts.pop(ident)
+                        if rpc_failure or typed_session_failure(result):
+                            adverse("agent_failed")
+                            kind="turn_failed"
+                        elif reason=="end_turn":
+                            usage=result.get("usage")
+                            output_evidence=(observed["tagged"] or
+                                isinstance(usage,dict) and type(usage.get("outputTokens")) is int
+                                and usage["outputTokens"]>0)
+                            if observed["legacy_error"]:
+                                # A contradictory answer/usage is not proof of
+                                # recovery: the v1 trace cannot resolve it.
+                                if output_evidence:
+                                    adverse("agent_outcome_unknown")
+                                    kind="turn_stopped"
+                                else:
+                                    adverse("agent_failed")
+                                    kind="turn_failed"
+                            elif a.agent=="codex" and not output_evidence:
+                                # No proof of model output: the legacy adapter
+                                # may have hidden a provider failure in prose.
+                                adverse("agent_outcome_unknown")
+                                kind="turn_stopped"
+                            else:
+                                kind="turn_completed"
+                        elif reason=="cancelled":
+                            adverse("cancelled")
+                            kind="turn_stopped"
+                        else:
+                            kind="turn_stopped"
+                elif ident in other_requests:
+                    request=other_requests.pop(ident)
+                    if request=="initialize" and a.agent=="codex" and "error" not in x and isinstance(result,dict):
+                        info=result.get("agentInfo")
+                        codex_adapter=(isinstance(info,dict) and
+                                       info.get("name")=="@agentclientprotocol/codex-acp")
         elif a.mode=="native" and a.agent=="codex":
             kind={"turn.completed":"turn_completed",
                   "turn.failed":"turn_failed"}.get(x.get("type")) if isinstance(x.get("type"),str) else None
+            if kind=="turn_failed":
+                adverse("agent_failed")
         if kind:
             event(tid,kind,final=False)
+    if prompts:
+        adverse("agent_outcome_unknown")
+        event(tid,"turn_stopped",final=False)
     return p.wait(),terminal,forwarding_failed
+
 
 def hook(a):
     # Fail open: notification hooks cannot change agent decisions or permissions.
@@ -589,12 +708,17 @@ def run(a):
             code,terminal,failed_forwarding=structured_result(p,a,tid)
         else:
             code,terminal,failed_forwarding=p.wait(),None,False
-        state=classify(a.mode,code) if a.mode=="acpx" and code==3 else (terminal or classify(a.mode,code))
+        # Preserve existing nonzero process-failure/timeout subscriptions and
+        # cancellation semantics. Inference failure can override a zero exit.
+        process_precedence=(a.mode=="acpx" and code==3 or
+                            code and terminal in ("agent_failed","agent_outcome_unknown"))
+        state=classify(a.mode,code) if process_precedence else (terminal or classify(a.mode,code))
         stage="finalize"
         event(tid,state,code)
-        emit({"task_id":tid,"exit_code":code,"state":state,
-              "output_forwarding_failed":failed_forwarding},sys.stderr)
-        return code or int(failed_forwarding)
+        effective_code=code or int(failed_forwarding or terminal in ("agent_failed","agent_outcome_unknown"))
+        emit({"task_id":tid,"exit_code":code,"effective_exit_code":effective_code,"state":state,
+              "agent_outcome":terminal,"output_forwarding_failed":failed_forwarding},sys.stderr)
+        return effective_code
     except KeyboardInterrupt:
         live=p is not None and p.poll() is None
         run_diagnostic(tid,stage,KeyboardInterrupt())
