@@ -658,6 +658,52 @@ def observer_environment(owner=None, notify=True):
         env["AGENT_NOTIFY_MUTE"]="1"
     return env
 
+class RootMemoryCounters(C.Structure):
+    """PROCESS_MEMORY_COUNTERS_EX; all sizes are native SIZE_T bytes."""
+    _fields_ = [("cb", W.DWORD), ("PageFaultCount", W.DWORD)] + [
+        (name, C.c_size_t) for name in (
+            "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+            "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+            "PagefileUsage", "PeakPagefileUsage", "PrivateUsage")]
+
+
+def root_resource_metrics(p):
+    """Best-effort counters for the exact completed Popen process, never its tree."""
+    unknown = {"status": "unknown", "scope": "root-process-only"}
+    try:
+        if p.returncode is None:
+            return {**unknown, "reason": "process_not_finished"}
+        # On supported CPython/Windows Popen owns this handle until disposal.
+        # Do not reopen a PID after exit: that could identify a different process.
+        handle = int(p._handle)
+        query = C.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+        query.argtypes = [W.HANDLE, C.POINTER(RootMemoryCounters), W.DWORD]
+        query.restype = W.BOOL
+        counters = RootMemoryCounters()
+        counters.cb = C.sizeof(counters)
+        if not query(handle, C.byref(counters), counters.cb):
+            return {**unknown, "reason": "native_query_failed"}
+        if not counters.PeakWorkingSetSize or not counters.PeakPagefileUsage:
+            return {**unknown, "reason": "missing_peak_counters"}
+        return {"status": "observed", "scope": "root-process-only",
+                "method": "win-native-peak",
+                "peak_working_set_bytes": counters.PeakWorkingSetSize,
+                "peak_process_commit_bytes": counters.PeakPagefileUsage}
+    except (Exception, KeyboardInterrupt):
+        # Optional diagnostic failure must not change the child outcome or
+        # trigger a replay. No exception messages or private arguments emitted.
+        return {**unknown, "reason": "counter_unavailable"}
+
+
+def resource_receipt(a, p=None):
+    if not getattr(a, "resource_metrics", False):
+        return {}
+    if p is None:
+        return {"resource_metrics": {"status": "unknown", "scope": "root-process-only",
+                                     "reason": "monitor_or_launch_incomplete"}}
+    return {"resource_metrics": root_resource_metrics(p)}
+
+
 def run(a):
     a.notify=(a.agent!="fixture") if a.notify is None else a.notify
     if routine_diagnostic(a) or os.environ.get("AGENT_NOTIFY_MUTE")=="1":
@@ -676,6 +722,13 @@ def run(a):
         a.events="turn_completed,turn_failed,permission_required,user_input_required,authentication_required,process_failed,infrastructure_failure,monitor_interrupted"
     if a.mode=="acpx":
         validated_acpx_args(a)
+    metrics_enabled=getattr(a,"resource_metrics",False)
+    if metrics_enabled and not a.headless:
+        raise ValueError("Resource metrics require a headless run")
+    # Prepare the optional incomplete receipt before launching or registering.
+    # Recovery handlers never call any optional measurement code.
+    incomplete_metrics={"resource_metrics":{"status":"unknown","scope":"root-process-only",
+                        "reason":"monitor_or_launch_incomplete"}} if metrics_enabled else {}
     scoped=one_shot_owner(a)
     tid = new_task(a,a.mode,scoped=scoped)
     emit({"task_id":tid,"event":"registered"},sys.stderr)
@@ -716,8 +769,17 @@ def run(a):
         stage="finalize"
         event(tid,state,code)
         effective_code=code or int(failed_forwarding or terminal in ("agent_failed","agent_outcome_unknown"))
+        metrics={}
+        if metrics_enabled:
+            # The terminal outcome is already established. The entire optional
+            # observation boundary, including receipt construction, is best effort.
+            try:
+                metrics=resource_receipt(a,p)
+            except (Exception, KeyboardInterrupt):
+                metrics={"resource_metrics":{"status":"unknown","scope":"root-process-only",
+                                             "reason":"counter_unavailable"}}
         emit({"task_id":tid,"exit_code":code,"effective_exit_code":effective_code,"state":state,
-              "agent_outcome":terminal,"output_forwarding_failed":failed_forwarding},sys.stderr)
+              "agent_outcome":terminal,"output_forwarding_failed":failed_forwarding,**metrics},sys.stderr)
         return effective_code
     except KeyboardInterrupt:
         live=p is not None and p.poll() is None
@@ -726,7 +788,7 @@ def run(a):
               key="monitor_interrupted:run" if live else None)
         emit({"task_id":tid,"state":"monitor_interrupted","child_pid":p.pid if p is not None else None,
               "child_running":live,"recoverable_identity":live and identity_recorded,
-              "retry_automatically":False},sys.stderr)
+              "retry_automatically":False,**incomplete_metrics},sys.stderr)
         return 130
     except (OSError,ValueError,sqlite3.Error) as exc:
         # Never settle a still-running child as a completed launch failure.
@@ -740,7 +802,7 @@ def run(a):
             data={"stage":stage,"error_type":type(exc).__name__,"diagnostic_persistence_failed":True}
         emit({"task_id":tid,"state":state,"child_pid":p.pid if p is not None else None,
               "child_running":live,"recoverable_identity":recoverable,
-              "retry_automatically":False,**data},sys.stderr)
+              "retry_automatically":False,**data,**incomplete_metrics},sys.stderr)
         return 1
     finally:
         if p is not None and p.stdout is not None:
@@ -1647,6 +1709,7 @@ def main():
     r=sub.add_parser("run"); common(r)
     r.add_argument("--mode",choices=["native","acpx"],default="native")
     r.add_argument("--headless",action="store_true",help="Close stdin; for explicit one-shot commands only")
+    r.add_argument("--resource-metrics",action="store_true",help="Optional native peak memory of the launched root process in the final receipt; headless only")
     r.add_argument("--structured",action="store_true",help="Consume official one-shot NDJSON events; do not forward raw stdout")
     r.add_argument("--forward-output",action="store_true",help="Explicitly forward raw structured stdout (may contain private content)")
     r.add_argument("--turn-hooks",action="store_true",help="Per-invocation Claude hooks; no global settings change")

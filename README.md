@@ -18,6 +18,19 @@ The wrapper, native hooks and recovery task run daily on the maintainer's
 Windows 11 workstation, and each release archive is installed and tested in a
 disposable location. Hosted CI builds and tests on Windows Server 2022 and 2025. Read [Limitations](#limitations) before relying on it.
 
+### Optional local resource measurements
+
+Headless `run` invocations may include `--resource-metrics` before the argument
+separator. The final JSON receipt on stderr then includes `resource_metrics`:
+best-effort peak working-set bytes and peak process commit bytes for the exact
+launched root process. The scope is **root-process-only**: it does not include
+child processes, remote providers, GPU memory, or a full workload budget.
+Unavailable or interrupted measurements are reported as unknown; they do not
+change the child exit code or cause a retry. The option does not change process
+ownership, lifetime, notifications, or containment. Metrics are local receipt
+metadata, not persisted in the task database or sent to a service. Normal
+invocations and detached queue execution are unchanged.
+
 ## Requirements
 
 - Windows 11 x64 (Windows Server 2022 and 2025 pass automated tests only)
