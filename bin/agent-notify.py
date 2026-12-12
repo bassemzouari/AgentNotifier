@@ -2657,6 +2657,8 @@ def main():
     h=sub.add_parser("hook"); h.set_defaults(fn=hook)
     d=sub.add_parser("doctor"); d.set_defaults(fn=doctor)
     ns=sub.add_parser("native-status"); ns.add_argument("--limit",type=int,default=30); ns.set_defaults(fn=native.status)
+    no=sub.add_parser("native-observation-plan",help="Read-only current and superseded native observation report")
+    no.add_argument("--limit",type=int,default=100); no.set_defaults(fn=native.observation_plan)
     pref=sub.add_parser("preference")
     pref.add_argument("mode",choices=["mute","unmute","next-mute"])
     pref.add_argument("scope",choices=["global","agent","session"])

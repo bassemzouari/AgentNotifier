@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Preserve superseded unresolved native observations and uniquely correlated late stable-turn evidence. Add a read-only observation report with historical provider receipts; distinguish lifecycle observations from actual session liveness without changing maintenance admission.
+
 - Add explicit reviewed-snapshot interruption reconciliation for departed monitors and exact persisted native terminal-flag inconsistencies. Preserve provider uncertainty, deduplication history, audit receipts and retention exclusions; no replay, notification resend or automatic retirement.
 
 - Add restricted one-shot cooperative ACPX supervisor and durable exact-request cancellation registry; separate provider evidence, force authorization, local termination and verified cleanup. Add read-only interruption assessment. Development only, pending production maintenance qualification.

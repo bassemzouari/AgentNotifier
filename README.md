@@ -93,6 +93,16 @@ terminal evidence. Live or uncertain identities, stale snapshots and
 ambiguous native records are refused. No replay or new toast is sent.
 See [architecture](docs/architecture.md#explicit-interruption-reconciliation-development).
 
+### Native observation history (development)
+
+    python $n native-observation-plan --limit 100
+
+Inspect current and superseded native observations and prior provider
+reconciliation receipts without changing the database. Active flags describe
+observations, not confirmed process or session liveness. Correlated late
+terminal observations for older stable turns do not send new notifications
+or alter newer turns. This command does not waive maintenance guards.
+
 ## Requirements
 
 - Windows 11 x64 (Windows Server 2022 and 2025 pass automated tests only)

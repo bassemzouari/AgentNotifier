@@ -272,3 +272,43 @@ migration still requires a genuine maintenance window, all other admission
 guards and explicit operator confirmation. Historical unresolved native rows
 without exact evidence remain blockers; no automatic force-settlement,
 provider cancellation, prompt replay or process termination occurs.
+
+
+## Native observation history (development)
+
+The existing native_sessions.active field is a notification lifecycle flag,
+not evidence that a provider turn or process is executing. A current
+observation can await a terminal hook, contain an observed terminal hook,
+have a provider-terminal reconciliation receipt, be inactive without
+verified evidence, or contain inconsistent terminal evidence. The read-only
+native-observation-plan command distinguishes these states and reports
+session_liveness as not_established. It preserves current and historical
+provider repair receipts without interpreting them as a live status API.
+
+When a distinct new start supersedes an active native observation, preserve
+the old sequence, token, observed timestamps and successor sequence in
+native_superseded_observations within the same transaction. This is not a
+terminal event or proof of termination. No synthetic hook is emitted.
+For a stable-turn adapter, a delayed terminal hook whose exact identity
+maps uniquely to that preserved sequence may be recorded separately in
+native_late_terminals. Duplicate kinds are ignored; multiple terminal
+kinds remain conflicting observations rather than a guessed final result.
+These records never affect the current sequence, active flag, preference,
+notification or scoped-owner recovery claim. Unbound adapters retain
+superseded observations but cannot assign a late terminal to them without
+stable correlation evidence.
+
+The observation report uses bounded read-only snapshots, explicit counts
+and truncation, recognizes absent legacy history tables, and refuses an
+incomplete table pair. An absent history schema or empty historical table
+does not establish that there were no older unresolved turns. Existing
+provider audit rows remain visible even after a subsequent start.
+The additive tables survive rollback; older runtimes do not populate the
+new history. Normal notification behavior and hook registration are unchanged.
+No automatic repair, deletion, session retirement or age-based classification
+is introduced.
+
+This distinction does not waive maintenance preconditions. Current
+unresolved active flags and unfinished wrapped tasks continue to block
+bootstrap migration. Superseded records do not constitute a complete
+provider activity inventory; external quiescence is still mandatory.
