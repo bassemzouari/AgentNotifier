@@ -13,14 +13,14 @@ prompt or response text.
 
 ## Status
 
-v0.8.0 is the first public release. It is a pre-1.0 release for Windows 11 x64.
+v0.8.1 is a pre-1.0 maintenance release for Windows 11 x64.
 The wrapper, native hooks and recovery task run daily on the maintainer's
 Windows 11 workstation, and each release archive is installed and tested in a
 disposable location. Hosted CI builds and tests on Windows Server 2022 and 2025. Read [Limitations](#limitations) before relying on it.
 
 ### Execution observation status
 
-The development version's default `status` observation schema (2) distinguishes
+The default `status` observation schema (2) introduced in v0.8.1 distinguishes
 a live monitor, a proven departed monitor, and unverifiable process identity.
 For existing scripts that require the older boolean and state vocabulary,
 request `status --status-schema 1`. Its legacy projection is lossy; do not use
@@ -52,14 +52,14 @@ only for the integrations that use them.
 
 ## Install
 
-1. Download `AgentNotifier-0.8.0-win-x64.zip` and
-   `AgentNotifier-0.8.0-SHA256SUMS.txt` from the
-   [v0.8.0 release](https://github.com/bassemzouari/AgentNotifier/releases/tag/v0.8.0).
+1. Download `AgentNotifier-0.8.1-win-x64.zip` and
+   `AgentNotifier-0.8.1-SHA256SUMS.txt` from the
+   [v0.8.1 release](https://github.com/bassemzouari/AgentNotifier/releases/tag/v0.8.1).
 2. Check the archive digest before extracting it:
 
    ```powershell
-   $expected = (Get-Content .\AgentNotifier-0.8.0-SHA256SUMS.txt).Split(' ')[0]
-   (Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.8.0-win-x64.zip).Hash -eq $expected
+   $expected = (Get-Content .\AgentNotifier-0.8.1-SHA256SUMS.txt).Split(' ')[0]
+   (Get-FileHash -Algorithm SHA256 .\AgentNotifier-0.8.1-win-x64.zip).Hash -eq $expected
    ```
 
    This must print `True`. A matching digest detects a damaged download.

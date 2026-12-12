@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 (2026-12-12)
+
+Pre-1.0 maintenance release with an explicit status output contract change.
+
+### Compatibility
+
+- Default status schema 2 exposes unverifiable identity as unknown, including nullable `child_observed_running`. Consumers of the 0.8.0 boolean/state contract can request `status --status-schema 1`.
+- Structured executions may now return a nonzero wrapper exit code despite a zero child exit code when agent failure or an unverified outcome is detected. Inspect the receipt and verify deliverables independently.
+
+### Changes
 
 - Add opt-in root-process peak working-set and process-commit measurements to headless receipts.
 

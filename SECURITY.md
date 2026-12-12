@@ -13,7 +13,8 @@ maintenance period or automatic update service.
 
 Supported environment: Windows 11 x64 with Python 3.12 or 3.13. Windows Server
 2022 and 2025 are covered by automated tests only. Detached ACPX monitoring is
-tested with ACPX 0.23.0.
+recognized for exact ACPX versions 0.23.0 and 0.24.0; see
+[compatibility limits](docs/detached-acpx.md).
 
 ## Reporting a vulnerability
 

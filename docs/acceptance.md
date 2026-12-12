@@ -211,3 +211,24 @@ session correlated to one history-confirmed completion. Visual banners,
 button interaction, interactive permission/cancellation events and actual
 logon/reboot recovery remain unaccepted. See [stable acceptance gates](stable-acceptance-gates.md)
 for the controlled observations and their limits.
+
+## v0.8.1 runtime qualification
+
+The development runtime payload underlying this release was qualified on
+Windows 11 x64 with Python 3.12. The complete local suite ran 277 tests
+(273 passed, 4 skipped); skipped cases require opt-in OpenCode fixtures or
+a disposable hosted registry environment. Independent review findings
+were resolved. Two competing attachment processes, access-denied identity,
+PID reuse and lost-monitor recovery passed. Native process observation
+confirmed that an exited process may retain its creation token and a
+signaled handle even when its executable-image query fails.
+
+The development archive was independently verified, installed in isolation,
+and exercised with six concurrent muted synthetic executions. All six
+settled once with distinct identities and SQLite integrity intact.
+Isolated activation, rollback and reactivation passed. The same payload
+was activated in the maintainer's versioned runtime after an online backup;
+post-activation smoke, doctor, integrity and record-identity preservation
+checks passed. This is not a reboot, visible notification, long-duration
+load, or universal live-agent acceptance result. Release metadata and
+exact tagged distribution are subject to separate CI and artifact gates.
