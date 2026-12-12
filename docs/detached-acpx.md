@@ -1,6 +1,13 @@
 # Detached ACPX queue monitoring
 
-Supported protocol: ACPX 0.23.0. The queue command submits to an existing named
+Recognized protocol versions: ACPX 0.23.0 and 0.24.0 (exact versions only).
+Both versions passed synthetic, isolated queue submission, passive monitoring,
+watcher-expiry recovery, exact request correlation and completion deduplication.
+This does not establish compatibility of live sessions across an ACPX upgrade:
+settle existing queued requests and close owned sessions normally before changing
+an installed ACPX version. Provider-specific behavior requires separate testing.
+
+The queue command submits to an existing named
 session in the exact working directory and returns after acknowledgement,
 without waiting for the agent turn. It starts a detached, bounded passive
 journal watcher. It is not a general-purpose background job scheduler.

@@ -10,6 +10,7 @@
 | v0.6.0 | Portable installation, upgrade and rollback |
 | v0.7.0 | Release hardening and public-readiness review |
 | v0.8.0 | First public release (pre-1.0) |
+| v0.8.1 | Process identity, structured outcomes, resource metrics, ACPX compatibility |
 | v1.0.0 | Stable verified release |
 
 Keep changes in feature branches; use separate worktrees for concurrent agents.

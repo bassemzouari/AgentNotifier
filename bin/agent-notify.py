@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 STATE_DIR = Path(os.environ.get("AGENT_NOTIFIER_STATE_DIR", str(ROOT / "notification-state"))).resolve()
 DB = STATE_DIR / "tasks.sqlite3"
 PROCESS_EVENTS = ("process_succeeded", "process_failed", "infrastructure_failure",
-                  "execution_timeout", "cancelled", "monitor_interrupted")
+                  "execution_timeout", "cancelled", "monitor_interrupted",
+                  "agent_failed", "agent_outcome_unknown")
 TURN_EVENTS = ("turn_completed", "turn_failed", "turn_stopped",
                "permission_required", "user_input_required", "authentication_required")
 EVENTS = PROCESS_EVENTS + TURN_EVENTS
@@ -86,7 +87,7 @@ def connection():
         db.close()
 
 class Handle:
-    def __init__(self,pid):
+    def __init__(self,pid,*,query_image=True):
         self.h = K.OpenProcess(0x101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         if not self.h:
             raise OSError(C.get_last_error(), "OpenProcess")
@@ -95,11 +96,13 @@ class Handle:
             if not K.GetProcessTimes(self.h, *(C.byref(t) for t in times)):
                 raise OSError(C.get_last_error(), "GetProcessTimes")
             self.creation = str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
-            buf = C.create_unicode_buffer(32768)
-            size = W.DWORD(len(buf))
-            if not K.QueryFullProcessImageNameW(self.h, 0, buf, C.byref(size)):
-                raise OSError(C.get_last_error(), "QueryFullProcessImageNameW")
-            self.image = buf.value
+            self.image = None
+            if query_image:
+                buf = C.create_unicode_buffer(32768)
+                size = W.DWORD(len(buf))
+                if not K.QueryFullProcessImageNameW(self.h, 0, buf, C.byref(size)):
+                    raise OSError(C.get_last_error(), "QueryFullProcessImageNameW")
+                self.image = buf.value
         except BaseException:
             self.close()
             raise
@@ -174,6 +177,8 @@ def event(tid,kind,code=None,final=True,key=None,disable_after=False,guard=None)
         return True
     label = {"process_succeeded":"Process exited successfully",
              "process_failed":"Process failed",
+             "agent_failed":"Agent reported a terminal failure",
+             "agent_outcome_unknown":"Agent outcome unverified",
              "execution_timeout":"ACPX response timed out",
              "cancelled":"ACPX reported cancellation",
              "infrastructure_failure":"Monitoring or launch failed",
@@ -392,10 +397,51 @@ def forward_structured_line(line):
         stream.flush()
 
 
+def provider_error_envelope(text):
+    """Recognize the legacy Codex ACP untagged service-error envelope, not prose."""
+    if not isinstance(text,str) or len(text)>16384:
+        return False
+    try:
+        value=json.loads(text)
+    except (ValueError,TypeError):
+        return False
+    if not isinstance(value,dict) or value.get("type")!="error":
+        return False
+    status=value.get("status")
+    error=value.get("error")
+    return (type(status) is int and 400<=status<=599 and isinstance(error,dict)
+            and isinstance(error.get("type"),str) and bool(error["type"])
+            and isinstance(error.get("message"),str) and bool(error["message"].strip())
+            and isinstance(error.get("code"),str) and bool(error["code"]))
+
+
+def typed_session_failure(result):
+    # Codex ACP AIR extension: a terminal response may say end_turn AND
+    # carry an error. Warnings are not terminal failures.
+    obj=result
+    for key in ("_meta","jetbrains","air","sessionFailure"):
+        obj=obj.get(key) if isinstance(obj,dict) else None
+    return isinstance(obj,dict) and obj.get("severity")=="error"
+
+
+def valid_rpc_error(value):
+    return (isinstance(value,dict) and type(value.get("code")) is int
+            and isinstance(value.get("message"),str))
+
+
 def structured_result(p,a,tid):
-    prompt_ids=set()
+    prompts={}
+    other_requests={}
+    codex_adapter=False
     terminal=None
     forwarding_failed=False
+    priority={None:0,"cancelled":1,"agent_outcome_unknown":2,"agent_failed":3}
+
+    def adverse(outcome):
+        nonlocal terminal
+        if priority[outcome]>priority[terminal]:
+            terminal=outcome
+
     for line in p.stdout:
         if a.forward_output and not forwarding_failed:
             try:
@@ -417,29 +463,104 @@ def structured_result(p,a,tid):
         kind=None
         if a.mode=="acpx" and x.get("jsonrpc")=="2.0":
             ident=x.get("id")
-            if not isinstance(ident,(int,str)):
-                continue
-            if x.get("method")=="session/prompt":
-                prompt_ids.add(ident)
-            elif ident in prompt_ids and "method" not in x:
-                result=x.get("result")
-                reason=result.get("stopReason") if isinstance(result,dict) else None
-                if reason=="end_turn":
-                    kind="turn_completed"
-                elif reason=="cancelled":
-                    terminal="cancelled"
+            method=x.get("method")
+            result=x.get("result")
+            params=x.get("params")
+            valid_id=type(ident) in (int,str)
+            if method=="session/prompt" and valid_id:
+                session=params.get("sessionId") if isinstance(params,dict) else None
+                if ident in prompts:
+                    adverse("agent_outcome_unknown")
+                prompts[ident]={"session":session,"legacy_error":False,"tagged":False,
+                                "ambiguous":ident in other_requests or ident in prompts}
+            elif isinstance(method,str) and valid_id:
+                # ACPX's flattened trace does not identify request direction.
+                # Same IDs in overlapping requests cannot be reliably attributed.
+                other_requests[ident]=method if ident not in other_requests else None
+                if ident in prompts:
+                    prompts[ident]["ambiguous"]=True
+            elif method=="session/update" and codex_adapter and isinstance(params,dict):
+                session=params.get("sessionId")
+                candidates=[v for v in prompts.values() if isinstance(session,str)
+                            and v["session"]==session]
+                update=params.get("update")
+                if len(candidates)==1 and isinstance(update,dict) and update.get("sessionUpdate")=="agent_message_chunk":
+                    content=update.get("content")
+                    text=content.get("text") if isinstance(content,dict) and content.get("type")=="text" else None
+                    if isinstance(text,str) and text.strip():
+                        current=candidates[0]
+                        meta=update.get("_meta")
+                        phase_meta=meta.get("codex") if isinstance(meta,dict) else None
+                        phase=phase_meta.get("phase") if isinstance(phase_meta,dict) else None
+                        message_id=update.get("messageId")
+                        tagged=isinstance(message_id,str) and bool(message_id)
+                        if phase=="final_answer" or (phase is None and tagged):
+                            current["tagged"]=True
+                        elif not tagged and phase is None and provider_error_envelope(text):
+                            current["legacy_error"]=True
+            elif valid_id and "method" not in x:
+                observed=prompts.get(ident)
+                if observed is not None and observed["ambiguous"]:
+                    prompts.pop(ident)
+                    other_requests.pop(ident,None)
+                    adverse("agent_outcome_unknown")
                     kind="turn_stopped"
-                elif reason in ("max_tokens","max_turn_requests","refusal"):
-                    kind="turn_stopped"
-                elif "error" in x:
-                    kind="turn_failed"
-                prompt_ids.discard(ident)
+                elif observed is not None:
+                    # Reject malformed or unknown terminal frames without
+                    # consuming the request; EOF then reports uncertainty.
+                    reason=result.get("stopReason") if isinstance(result,dict) else None
+                    rpc_failure=("result" not in x and valid_rpc_error(x.get("error")))
+                    valid_result=("error" not in x and reason in (
+                        "end_turn","cancelled","max_tokens","max_turn_requests","refusal"))
+                    if rpc_failure or valid_result:
+                        prompts.pop(ident)
+                        if rpc_failure or typed_session_failure(result):
+                            adverse("agent_failed")
+                            kind="turn_failed"
+                        elif reason=="end_turn":
+                            usage=result.get("usage")
+                            output_evidence=(observed["tagged"] or
+                                isinstance(usage,dict) and type(usage.get("outputTokens")) is int
+                                and usage["outputTokens"]>0)
+                            if observed["legacy_error"]:
+                                # A contradictory answer/usage is not proof of
+                                # recovery: the v1 trace cannot resolve it.
+                                if output_evidence:
+                                    adverse("agent_outcome_unknown")
+                                    kind="turn_stopped"
+                                else:
+                                    adverse("agent_failed")
+                                    kind="turn_failed"
+                            elif a.agent=="codex" and not output_evidence:
+                                # No proof of model output: the legacy adapter
+                                # may have hidden a provider failure in prose.
+                                adverse("agent_outcome_unknown")
+                                kind="turn_stopped"
+                            else:
+                                kind="turn_completed"
+                        elif reason=="cancelled":
+                            adverse("cancelled")
+                            kind="turn_stopped"
+                        else:
+                            kind="turn_stopped"
+                elif ident in other_requests:
+                    request=other_requests.pop(ident)
+                    if request=="initialize" and a.agent=="codex" and "error" not in x and isinstance(result,dict):
+                        info=result.get("agentInfo")
+                        codex_adapter=(isinstance(info,dict) and
+                                       info.get("name")=="@agentclientprotocol/codex-acp")
         elif a.mode=="native" and a.agent=="codex":
             kind={"turn.completed":"turn_completed",
                   "turn.failed":"turn_failed"}.get(x.get("type")) if isinstance(x.get("type"),str) else None
+            if kind=="turn_failed":
+                adverse("agent_failed")
         if kind:
             event(tid,kind,final=False)
+    if prompts:
+        adverse("agent_outcome_unknown")
+        event(tid,"turn_stopped",final=False)
     return p.wait(),terminal,forwarding_failed
+
 
 def hook(a):
     # Fail open: notification hooks cannot change agent decisions or permissions.
@@ -539,6 +660,52 @@ def observer_environment(owner=None, notify=True):
         env["AGENT_NOTIFY_MUTE"]="1"
     return env
 
+class RootMemoryCounters(C.Structure):
+    """PROCESS_MEMORY_COUNTERS_EX; all sizes are native SIZE_T bytes."""
+    _fields_ = [("cb", W.DWORD), ("PageFaultCount", W.DWORD)] + [
+        (name, C.c_size_t) for name in (
+            "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+            "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+            "PagefileUsage", "PeakPagefileUsage", "PrivateUsage")]
+
+
+def root_resource_metrics(p):
+    """Best-effort counters for the exact completed Popen process, never its tree."""
+    unknown = {"status": "unknown", "scope": "root-process-only"}
+    try:
+        if p.returncode is None:
+            return {**unknown, "reason": "process_not_finished"}
+        # On supported CPython/Windows Popen owns this handle until disposal.
+        # Do not reopen a PID after exit: that could identify a different process.
+        handle = int(p._handle)
+        query = C.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+        query.argtypes = [W.HANDLE, C.POINTER(RootMemoryCounters), W.DWORD]
+        query.restype = W.BOOL
+        counters = RootMemoryCounters()
+        counters.cb = C.sizeof(counters)
+        if not query(handle, C.byref(counters), counters.cb):
+            return {**unknown, "reason": "native_query_failed"}
+        if not counters.PeakWorkingSetSize or not counters.PeakPagefileUsage:
+            return {**unknown, "reason": "missing_peak_counters"}
+        return {"status": "observed", "scope": "root-process-only",
+                "method": "win-native-peak",
+                "peak_working_set_bytes": counters.PeakWorkingSetSize,
+                "peak_process_commit_bytes": counters.PeakPagefileUsage}
+    except (Exception, KeyboardInterrupt):
+        # Optional diagnostic failure must not change the child outcome or
+        # trigger a replay. No exception messages or private arguments emitted.
+        return {**unknown, "reason": "counter_unavailable"}
+
+
+def resource_receipt(a, p=None):
+    if not getattr(a, "resource_metrics", False):
+        return {}
+    if p is None:
+        return {"resource_metrics": {"status": "unknown", "scope": "root-process-only",
+                                     "reason": "monitor_or_launch_incomplete"}}
+    return {"resource_metrics": root_resource_metrics(p)}
+
+
 def run(a):
     a.notify=(a.agent!="fixture") if a.notify is None else a.notify
     if routine_diagnostic(a) or os.environ.get("AGENT_NOTIFY_MUTE")=="1":
@@ -557,6 +724,13 @@ def run(a):
         a.events="turn_completed,turn_failed,permission_required,user_input_required,authentication_required,process_failed,infrastructure_failure,monitor_interrupted"
     if a.mode=="acpx":
         validated_acpx_args(a)
+    metrics_enabled=getattr(a,"resource_metrics",False)
+    if metrics_enabled and not a.headless:
+        raise ValueError("Resource metrics require a headless run")
+    # Prepare the optional incomplete receipt before launching or registering.
+    # Recovery handlers never call any optional measurement code.
+    incomplete_metrics={"resource_metrics":{"status":"unknown","scope":"root-process-only",
+                        "reason":"monitor_or_launch_incomplete"}} if metrics_enabled else {}
     scoped=one_shot_owner(a)
     tid = new_task(a,a.mode,scoped=scoped)
     emit({"task_id":tid,"event":"registered"},sys.stderr)
@@ -589,12 +763,26 @@ def run(a):
             code,terminal,failed_forwarding=structured_result(p,a,tid)
         else:
             code,terminal,failed_forwarding=p.wait(),None,False
-        state=classify(a.mode,code) if a.mode=="acpx" and code==3 else (terminal or classify(a.mode,code))
+        # Preserve existing nonzero process-failure/timeout subscriptions and
+        # cancellation semantics. Inference failure can override a zero exit.
+        process_precedence=(a.mode=="acpx" and code==3 or
+                            code and terminal in ("agent_failed","agent_outcome_unknown"))
+        state=classify(a.mode,code) if process_precedence else (terminal or classify(a.mode,code))
         stage="finalize"
         event(tid,state,code)
-        emit({"task_id":tid,"exit_code":code,"state":state,
-              "output_forwarding_failed":failed_forwarding},sys.stderr)
-        return code or int(failed_forwarding)
+        effective_code=code or int(failed_forwarding or terminal in ("agent_failed","agent_outcome_unknown"))
+        metrics={}
+        if metrics_enabled:
+            # The terminal outcome is already established. The entire optional
+            # observation boundary, including receipt construction, is best effort.
+            try:
+                metrics=resource_receipt(a,p)
+            except (Exception, KeyboardInterrupt):
+                metrics={"resource_metrics":{"status":"unknown","scope":"root-process-only",
+                                             "reason":"counter_unavailable"}}
+        emit({"task_id":tid,"exit_code":code,"effective_exit_code":effective_code,"state":state,
+              "agent_outcome":terminal,"output_forwarding_failed":failed_forwarding,**metrics},sys.stderr)
+        return effective_code
     except KeyboardInterrupt:
         live=p is not None and p.poll() is None
         run_diagnostic(tid,stage,KeyboardInterrupt())
@@ -602,7 +790,7 @@ def run(a):
               key="monitor_interrupted:run" if live else None)
         emit({"task_id":tid,"state":"monitor_interrupted","child_pid":p.pid if p is not None else None,
               "child_running":live,"recoverable_identity":live and identity_recorded,
-              "retry_automatically":False},sys.stderr)
+              "retry_automatically":False,**incomplete_metrics},sys.stderr)
         return 130
     except (OSError,ValueError,sqlite3.Error) as exc:
         # Never settle a still-running child as a completed launch failure.
@@ -616,24 +804,24 @@ def run(a):
             data={"stage":stage,"error_type":type(exc).__name__,"diagnostic_persistence_failed":True}
         emit({"task_id":tid,"state":state,"child_pid":p.pid if p is not None else None,
               "child_running":live,"recoverable_identity":recoverable,
-              "retry_automatically":False,**data},sys.stderr)
+              "retry_automatically":False,**data,**incomplete_metrics},sys.stderr)
         return 1
     finally:
         if p is not None and p.stdout is not None:
             p.stdout.close()
 
 
-# ACPX 0.23.0 emits a record-bound request acknowledgement and a passive journal.
-# Pin its observed protocol, rather than guessing across future versions.
+# ACPX 0.23.0 and 0.24.0 emit record-bound acknowledgements and passive journals.
+# Pin observed protocols, rather than guessing across future versions.
 QUEUE_EVENTS = "turn_completed,turn_failed,turn_stopped,cancelled,monitor_interrupted"
-QUEUE_PROTOCOL = "0.23.0"
+QUEUE_PROTOCOLS = ("0.23.0", "0.24.0")
 def queue_identity(value):
     return isinstance(value,str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}",value) is not None
 
 def acpx_queue_command(agent,cwd):
     entry=Path(exe("acpx.cmd")).parent/"node_modules/acpx/dist/cli.js"
     package=json.loads((entry.parent.parent/"package.json").read_text(encoding="utf-8"))
-    if package.get("version")!=QUEUE_PROTOCOL or not entry.is_file():
+    if package.get("version") not in QUEUE_PROTOCOLS or not entry.is_file():
         raise ValueError("Unsupported ACPX queue/watch protocol version")
     return [exe("node.exe"),str(entry),"--cwd",str(Path(cwd).resolve()),
             "--format","json","--json-strict","--suppress-reads"]
@@ -778,7 +966,9 @@ def queue_worker_state(pid,creation):
     if type(pid) is not int or pid <= 0 or not creation:
         return "unknown"
     try:
-        with Handle(pid) as worker:
+        # A terminated process can retain a signaled handle and creation token
+        # while its executable-image query is no longer available.
+        with Handle(pid,query_image=False) as worker:
             return "live" if worker.creation == creation and worker.running() else "gone"
     except OSError as exc:
         # OpenProcess returns ERROR_INVALID_PARAMETER for a nonexistent PID.
@@ -1381,14 +1571,15 @@ def history_plan(a):
     emit(result)
     return 0
 
-def process_matches(pid,creation):
-    if pid is None or creation is None:
-        return False
-    try:
-        with Handle(pid) as h:
-            return h.creation==creation and h.running()
-    except OSError:
-        return False
+class AttachOwnerUnverified(ValueError):
+    """The existing monitor may still own the execution."""
+
+
+def observed_child_identity(pid,creation):
+    if pid is None and creation is None:
+        return "not_registered"
+    state=queue_worker_state(pid,creation)
+    return "unknown" if state=="unowned" else state
 
 def register_attach(a,h):
     with Handle(os.getpid()) as worker, connection() as db:
@@ -1396,14 +1587,22 @@ def register_attach(a,h):
         existing=db.execute("SELECT * FROM tasks WHERE pid=? AND creation=? AND ended IS NULL",
                             (a.pid,h.creation)).fetchone()
         if existing:
-            if process_matches(existing["worker_pid"],existing["worker_creation"]):
+            owner_state=queue_worker_state(existing["worker_pid"],existing["worker_creation"])
+            if owner_state=="unknown":
+                raise AttachOwnerUnverified("Existing monitor identity cannot be verified")
+            if owner_state=="live":
                 if a.explicit_notify and a.notify:
                     db.execute("UPDATE tasks SET enabled=1,filters=? WHERE id=?",
                                (a.events,existing["id"]))
                 return existing["id"],False
-            # Recover the existing identity instead of sending duplicate notifications.
-            db.execute("UPDATE tasks SET worker_pid=?,worker_creation=?,state='running',mode='attach' WHERE id=?",
-                       (os.getpid(),worker.creation,existing["id"]))
+            if owner_state!="gone":
+                raise AttachOwnerUnverified("No verified previous monitor identity")
+            # Recover only a demonstrably departed monitor, not an inaccessible one.
+            claimed=db.execute("""UPDATE tasks SET worker_pid=?,worker_creation=?,state='running',mode='attach'
+                WHERE id=? AND ended IS NULL AND worker_pid=? AND worker_creation=?""",
+                (os.getpid(),worker.creation,existing["id"],existing["worker_pid"],existing["worker_creation"]))
+            if claimed.rowcount!=1:
+                raise AttachOwnerUnverified("Monitor ownership changed before transfer")
             if a.explicit_notify and a.notify:
                 db.execute("UPDATE tasks SET enabled=1,filters=? WHERE id=?",
                            (a.events,existing["id"]))
@@ -1459,11 +1658,24 @@ def status(a):
                 q=db.execute("SELECT record_id,request_id,session_name FROM queued_requests WHERE task_id=?",(r["id"],)).fetchone()
                 if q is not None: d["queue"]=dict(q)
             if r["ended"] is None:
-                live=process_matches(r["worker_pid"],r["worker_creation"])
-                child_live=process_matches(r["pid"],r["creation"])
-                d["child_observed_running"]=child_live
-                d["observed_state"]=r["state"] if live else (
-                    "monitor_lost_child_running" if child_live else "monitor_lost_outcome_unknown")
+                owner=queue_worker_state(r["worker_pid"],r["worker_creation"])
+                child=observed_child_identity(r["pid"],r["creation"])
+                legacy_state=r["state"] if owner=="live" else (
+                    "monitor_lost_child_running" if child=="live" else "monitor_lost_outcome_unknown")
+                if getattr(a,"status_schema",2)==1:
+                    # Compatibility projection only: false means not positively observed.
+                    d["child_observed_running"]=child=="live"
+                    d["observed_state"]=legacy_state
+                else:
+                    d["worker_identity_state"]=owner
+                    d["child_identity_state"]=child
+                    d["child_observed_running"]=None if child=="unknown" else child=="live"
+                    if owner=="unknown":
+                        d["observed_state"]="monitor_identity_unknown"
+                    elif owner=="unowned" and r["mode"]=="acpx-queue":
+                        d["observed_state"]=r["state"]
+                    else:
+                        d["observed_state"]=legacy_state
             d["events"] = [dict(x) for x in db.execute("SELECT kind,observed,delivery FROM events WHERE task_id=?",(r["id"],))]
             # A terminal task can still be between delivery claim and the
             # external side effect. A claimed record is never retried blindly.
@@ -1523,6 +1735,7 @@ def main():
     r=sub.add_parser("run"); common(r)
     r.add_argument("--mode",choices=["native","acpx"],default="native")
     r.add_argument("--headless",action="store_true",help="Close stdin; for explicit one-shot commands only")
+    r.add_argument("--resource-metrics",action="store_true",help="Optional native peak memory of the launched root process in the final receipt; headless only")
     r.add_argument("--structured",action="store_true",help="Consume official one-shot NDJSON events; do not forward raw stdout")
     r.add_argument("--forward-output",action="store_true",help="Explicitly forward raw structured stdout (may contain private content)")
     r.add_argument("--turn-hooks",action="store_true",help="Per-invocation Claude hooks; no global settings change")
@@ -1577,7 +1790,10 @@ def main():
     t.set_defaults(fn=attach)
     i=sub.add_parser("identify"); i.add_argument("pid",type=int); i.set_defaults(fn=identity)
     s=sub.add_parser("status"); s.add_argument("--id"); s.add_argument("--limit",type=int,default=30)
-    s.add_argument("--active",action="store_true"); s.add_argument("--monitored",action="store_true"); s.set_defaults(fn=status)
+    s.add_argument("--active",action="store_true"); s.add_argument("--monitored",action="store_true")
+    s.add_argument("--status-schema",type=int,choices=(1,2),default=2,
+                   help="Observation schema: 2 exposes identity uncertainty; 1 retains the legacy lossy projection")
+    s.set_defaults(fn=status)
     for name,enabled in [("enable",True),("disable",False)]:
         x=sub.add_parser(name); x.add_argument("id"); x.set_defaults(fn=toggle,enabled=enabled)
     a=p.parse_args()
@@ -1587,6 +1803,7 @@ def main():
         # Avoid echoing arbitrary user arguments or payloads.
         data={"error":type(e).__name__}
         if isinstance(e,InvocationError): data.update(stage="validate_arguments",reason=e.code)
+        if isinstance(e,AttachOwnerUnverified): data.update(stage="attach_registration",reason="owner_identity_unknown")
         emit(data,sys.stderr)
         return 1
 

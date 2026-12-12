@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.1 (2026-12-12)
+
+Pre-1.0 maintenance release with an explicit status output contract change.
+
+### Compatibility
+
+- Default status schema 2 exposes unverifiable identity as unknown, including nullable `child_observed_running`. Consumers of the 0.8.0 boolean/state contract can request `status --status-schema 1`.
+- Structured executions may now return a nonzero wrapper exit code despite a zero child exit code when agent failure or an unverified outcome is detected. Inspect the receipt and verify deliverables independently.
+
+### Changes
+
+- Add opt-in root-process peak working-set and process-commit measurements to headless receipts.
+
+- Refuse attachment ownership transfer when the existing monitor identity is unverified. Status schema 2 exposes uncertainty and unowned queued requests; use `status --status-schema 1` for the legacy projection.
+
+- Recognize ACPX 0.24.0 alongside 0.23.0 for detached queue monitoring; keep unknown versions rejected.
+
+- Distinguish structured agent failure and unverified outcomes from a successful child exit; preserve the child status and return nonzero for confirmed or ambiguous terminal failures. Recognize correlated ACP RPC errors, Codex ACP failure metadata and legacy untagged service-error envelopes without treating tagged model JSON as an error.
+
 ## 0.8.0 (2026-12-09)
 
 First public release. Pre-1.0; Windows 11 x64 with Python 3.12 or later.

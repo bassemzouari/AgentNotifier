@@ -44,6 +44,28 @@ class QueueTests(unittest.TestCase):
     def row(self,tid):
         with m.connection() as db:
             return dict(db.execute("SELECT * FROM tasks WHERE id=?",(tid,)).fetchone())
+    def test_queue_protocol_exact_versions(self):
+        prefix=self.root/"npm"
+        entry=prefix/"node_modules/acpx/dist/cli.js"
+        entry.parent.mkdir(parents=True)
+        entry.write_text("// fixture, not executed",encoding="utf-8")
+        package=entry.parent.parent/"package.json"
+        with patch.object(m,"exe",side_effect=lambda name: str(prefix/name)):
+            for version in ("0.23.0","0.24.0"):
+                with self.subTest(version=version):
+                    package.write_text(json.dumps({"version":version}),encoding="utf-8")
+                    self.assertEqual(m.acpx_queue_command("fixture",self.root),
+                        [str(prefix/"node.exe"),str(entry),"--cwd",str(self.root.resolve()),
+                         "--format","json","--json-strict","--suppress-reads"])
+            for version in ("0.22.0","0.24.1","0.25.0","0.24.0-rc.1",None,[],{}):
+                with self.subTest(version=version):
+                    package.write_text(json.dumps({"version":version}),encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        m.acpx_queue_command("fixture",self.root)
+            package.write_text(json.dumps({"version":"0.24.0"}),encoding="utf-8")
+            entry.unlink()
+            with self.assertRaises(ValueError):
+                m.acpx_queue_command("fixture",self.root)
     def test_ack_exact_scope_and_request(self):
         ack={"action":"prompt_queued","acpxRecordId":RECORD,"requestId":REQUEST}
         self.assertEqual(m.queue_ack(json.dumps(ack),RECORD),REQUEST)
