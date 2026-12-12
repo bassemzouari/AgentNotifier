@@ -2,6 +2,8 @@
 import importlib.util
 from pathlib import Path
 import sqlite3
+import queue
+from unittest.mock import Mock
 import tempfile
 import unittest
 from contextlib import closing
@@ -53,6 +55,25 @@ class EvidenceTests(unittest.TestCase):
         snapshot=self.snapshot()
         found=self.evidence()
         return m.assess(self.path,self.sid,snapshot[self.sid],found),found
+    def test_shutdown_requires_only_eof_no_trailing_frames(self):
+        for frames, valid in (([None],True),([],False),
+                              ([{"id":99,"result":{}},None],False),
+                              ([None,{"id":99,"result":{}}],False)):
+            with self.subTest(frames=frames):
+                c=m.CodexMetadata.__new__(m.CodexMetadata)
+                c.process=Mock()
+                c.process.wait.return_value=0
+                c.reader_thread=Mock()
+                c.reader_thread.is_alive.return_value=False
+                c.reader_error=False
+                c.frames=queue.Queue()
+                for frame in frames:c.frames.put(frame)
+                if valid:
+                    c.__exit__(None,None,None)
+                else:
+                    with self.assertRaises(m.EvidenceError):
+                        c.__exit__(None,None,None)
+
     def test_duplicate_rpc_keys_refused(self):
         with self.assertRaises(m.EvidenceError):
             m.unique_pairs([("id",1),("id",2)])

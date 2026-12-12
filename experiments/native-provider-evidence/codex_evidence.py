@@ -115,8 +115,17 @@ class CodexMetadata:
                 p.wait(timeout=10)
                 raise EvidenceError("App-server shutdown unverified")
             self.reader_thread.join(timeout=5)
-            if kind is None and (code != 0 or self.reader_error or self.reader_thread.is_alive()):
-                raise EvidenceError("App-server exit or control drain unverified")
+            if kind is None:
+                if code != 0 or self.reader_error or self.reader_thread.is_alive():
+                    raise EvidenceError("App-server exit or control drain unverified")
+                # The reader publishes exactly one EOF sentinel. Any other
+                # pending frame is an unsolicited response or request.
+                try:
+                    final = self.frames.get_nowait()
+                except queue.Empty as exc:
+                    raise EvidenceError("Missing RPC EOF") from exc
+                if final is not None or not self.frames.empty():
+                    raise EvidenceError("Unexpected trailing RPC frame")
         finally:
             # Avoid closing a buffered stream from another thread while its
             # read is blocked. The containing owned job handles a lost server.
@@ -135,6 +144,8 @@ class CodexMetadata:
                 if not isinstance(frame, dict):
                     raise EvidenceError("Invalid RPC frame")
                 if "id" in frame:
+                    if "method" in frame:
+                        raise EvidenceError("Unexpected server request")
                     self.frames.put(frame, timeout=2)
         except (OSError, ValueError, queue.Full):
             self.reader_error = True
