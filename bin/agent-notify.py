@@ -86,16 +86,21 @@ def connection():
     finally:
         db.close()
 
+def process_creation(handle):
+    """Read identity from the exact process object, including after exit."""
+    times = [W.FILETIME() for _ in range(4)]
+    if not K.GetProcessTimes(handle, *(C.byref(t) for t in times)):
+        raise OSError(C.get_last_error(), "GetProcessTimes")
+    return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+
+
 class Handle:
     def __init__(self,pid,*,query_image=True):
         self.h = K.OpenProcess(0x101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         if not self.h:
             raise OSError(C.get_last_error(), "OpenProcess")
         try:
-            times = [W.FILETIME() for _ in range(4)]
-            if not K.GetProcessTimes(self.h, *(C.byref(t) for t in times)):
-                raise OSError(C.get_last_error(), "GetProcessTimes")
-            self.creation = str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+            self.creation = process_creation(self.h)
             self.image = None
             if query_image:
                 buf = C.create_unicode_buffer(32768)
@@ -748,14 +753,16 @@ def run(a):
                              stdout=subprocess.PIPE if a.structured else None,
                              text=a.structured,encoding="utf-8" if a.structured else None,
                              errors="replace" if a.structured else None,env=env)
-        # Popen retains a process handle; process can exit before identity lookup.
+        # Supported CPython/Windows Popen owns the exact process handle until
+        # disposal. Borrow it without closing or reopening a numeric PID.
         stage="record_identity"
         try:
-            with Handle(p.pid) as h:
-                mark_running(tid,p.pid,h.creation)
-                identity_recorded=True
+            creation=process_creation(int(p._handle))
+            mark_running(tid,p.pid,creation)
+            identity_recorded=True
         except OSError:
-            # Already-exited child: Popen still retains its exit status.
+            # Preserve the exit receipt if even the retained identity query fails
+            # after a rapid exit; a live child remains an interrupted observation.
             if p.poll() is None:
                 raise
         stage="monitor"
@@ -770,7 +777,8 @@ def run(a):
         state=classify(a.mode,code) if process_precedence else (terminal or classify(a.mode,code))
         stage="finalize"
         event(tid,state,code)
-        effective_code=code or int(failed_forwarding or terminal in ("agent_failed","agent_outcome_unknown"))
+        effective_code=code or (130 if state=="cancelled" else
+            int(failed_forwarding or terminal in ("agent_failed","agent_outcome_unknown")))
         metrics={}
         if metrics_enabled:
             # The terminal outcome is already established. The entire optional
@@ -1630,15 +1638,29 @@ def attach(a):
         emit({"task_id":tid,"event":"attached"},sys.stderr)
         try:
             code = h.wait()
-            event(tid,classify("attach",code),code)
-            emit({"task_id":tid,"exit_code":code,"state":classify("attach",code)})
-            return 0
-        except KeyboardInterrupt:
-            event(tid,"monitor_interrupted")
-            return 130
-        except OSError:
-            event(tid,"infrastructure_failure")
-            return 1
+        except (KeyboardInterrupt,OSError) as exc:
+            # The observer failed, not necessarily the observed process. Keep
+            # the task open and retain its exact identity even when exit cannot
+            # be verified. A later CLI can take over after this owner exits.
+            try:
+                live=h.running()
+            except OSError:
+                live=None
+            data=run_diagnostic(tid,"attach_wait",exc)
+            try:
+                event(tid,"monitor_interrupted",final=False,key="monitor_interrupted:attach")
+            except (OSError,ValueError,sqlite3.Error):
+                # The event may have committed before delivery or its receipt failed.
+                data["interruption_event_unverified"]=True
+            emit({"task_id":tid,"state":"monitor_interrupted","child_pid":a.pid,
+                  "child_running":live,"recoverable_identity":live is True,
+                  "retry_automatically":False,**data},sys.stderr)
+            return 130 if isinstance(exc,KeyboardInterrupt) else 1
+        # Do not misclassify a failed delivery/receipt after a known wait result
+        # as an interruption of the process observation itself.
+        event(tid,classify("attach",code),code)
+        emit({"task_id":tid,"exit_code":code,"state":classify("attach",code)})
+        return 0
 
 def identity(a):
     with Handle(a.pid) as h:

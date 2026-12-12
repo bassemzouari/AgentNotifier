@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Preserve attached task identity and unsettled state when the monitor is interrupted or its wait fails. Deduplicate interruption events and report unknown child liveness explicitly.
+- Return wrapper exit code 130 for a structured cancellation with a zero child exit code; preserve the actual child exit code and existing nonzero exit precedence.
+- Read launched process identity from its retained Windows process handle, including rapid exit, without reopening the PID.
+
 ## 0.8.1 (2026-12-12)
 
 Pre-1.0 maintenance release with an explicit status output contract change.

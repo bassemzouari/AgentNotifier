@@ -180,6 +180,147 @@ class UnitTests(unittest.TestCase):
         with m.Handle(os.getpid()) as current:
             self.assertEqual(self.task_row(tid)["worker_creation"],current.creation)
 
+    def test_attach_wait_interruption_keeps_execution_unsettled(self):
+        for exc in (KeyboardInterrupt(), OSError(5,"fixture wait error")):
+            with self.subTest(error=type(exc).__name__):
+                child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],
+                                       stdin=subprocess.PIPE)
+                try:
+                    with m.Handle(child.pid) as h:
+                        a=argparse.Namespace(pid=child.pid,creation=h.creation,
+                            image=Path(h.image).name,agent="fixture",cwd=self.tmp.name,
+                            notify=False,events=m.DEFAULT_EVENTS)
+                    with patch.object(m.Handle,"wait",side_effect=exc),patch.object(m,"emit") as output:
+                        code=m.attach(a)
+                    self.assertEqual(code,130 if isinstance(exc,KeyboardInterrupt) else 1)
+                    self.assertIsNone(child.poll())
+                    tid=output.call_args_list[0].args[0]["task_id"]
+                    self.assertIsNone(self.task_row(tid)["ended"])
+                    rec=output.call_args_list[-1].args[0]
+                    self.assertEqual(rec["state"],"monitor_interrupted")
+                    self.assertTrue(rec["child_running"])
+                    self.assertTrue(rec["recoverable_identity"])
+                    self.assertFalse(rec["retry_automatically"])
+                    row=self.task_row(rec["task_id"])
+                    self.assertIsNone(row["ended"])
+                    self.assertEqual(row["pid"],child.pid)
+                    self.assertEqual(row["creation"],a.creation)
+                    with m.connection() as db:
+                        self.assertEqual(db.execute("SELECT kind FROM events WHERE task_id=?",
+                            (row["id"],)).fetchone()[0],"monitor_interrupted:attach")
+                        self.assertEqual(db.execute("SELECT stage FROM run_diagnostics WHERE task_id=?",
+                            (row["id"],)).fetchone()[0],"attach_wait")
+                finally:
+                    child.stdin.close()
+                    child.wait(timeout=10)
+
+    def test_run_uses_retained_child_handle_not_pid_reopen(self):
+        a=argparse.Namespace(agent="fixture",mode="native",cwd=self.tmp.name,notify=False,
+            events=m.DEFAULT_EVENTS,headless=True,structured=False,turn_hooks=False,next_turn=False,
+            forward_output=False,args=["--","-c","pass"])
+        real=m.Handle
+        def owner_only(pid,**kw):
+            self.assertEqual(pid,os.getpid(),"launch must not reopen child PID")
+            return real(pid,**kw)
+        with patch.object(m,"Handle",side_effect=owner_only),patch.object(m,"emit") as output:
+            self.assertEqual(m.run(a),0)
+        row=self.task_row(output.call_args_list[-1].args[0]["task_id"])
+        self.assertIsNotNone(row["pid"])
+        self.assertTrue(row["creation"].isdigit())
+        self.assertEqual(row["state"],"process_succeeded")
+
+    def test_cancelled_zero_child_exit_returns_nonzero_wrapper(self):
+        a=argparse.Namespace(agent="claude",mode="acpx",cwd=self.tmp.name,notify=False,
+            events=m.DEFAULT_EVENTS,headless=True,structured=True,turn_hooks=False,next_turn=False,
+            forward_output=False,args=["--","claude","exec"])
+        frames=[{"jsonrpc":"2.0","id":7,"method":"session/prompt"},
+                {"jsonrpc":"2.0","id":7,"result":{"stopReason":"cancelled"}}]
+        script="print("+repr("\n".join(json.dumps(x) for x in frames))+")"
+        with patch.object(m,"command",return_value=[sys.executable,"-c",script]),patch.object(m,"emit") as output:
+            self.assertEqual(m.run(a),130)
+        rec=output.call_args_list[-1].args[0]
+        self.assertEqual((rec["exit_code"],rec["effective_exit_code"],rec["state"],rec["agent_outcome"]),
+                         (0,130,"cancelled","cancelled"))
+        row=self.task_row(rec["task_id"])
+        self.assertEqual((row["state"],row["exit_code"]),("cancelled",0))
+
+    def test_attach_event_failure_does_not_misreport_diagnostic(self):
+        child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],
+                               stdin=subprocess.PIPE)
+        try:
+            with m.Handle(child.pid) as h:
+                a=argparse.Namespace(pid=child.pid,creation=h.creation,
+                    image=Path(h.image).name,agent="fixture",cwd=self.tmp.name,
+                    notify=False,events=m.DEFAULT_EVENTS)
+            with patch.object(m.Handle,"wait",side_effect=OSError(5,"fixture wait error")), \
+                 patch.object(m,"event",side_effect=sqlite3.OperationalError("private detail")), \
+                 patch.object(m,"emit") as output:
+                self.assertEqual(m.attach(a),1)
+            rec=output.call_args_list[-1].args[0]
+            self.assertTrue(rec["interruption_event_unverified"])
+            self.assertNotIn("diagnostic_persistence_failed",rec)
+            self.assertNotIn("private detail",str(rec))
+            self.assertIsNone(self.task_row(rec["task_id"])["ended"])
+            with m.connection() as db:
+                self.assertEqual(db.execute("SELECT stage FROM run_diagnostics WHERE task_id=?",
+                    (rec["task_id"],)).fetchone()[0],"attach_wait")
+        finally:
+            child.stdin.close()
+            child.wait(timeout=10)
+
+    def test_retained_creation_token_survives_process_exit(self):
+        child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],
+                               stdin=subprocess.PIPE)
+        try:
+            with m.Handle(child.pid) as h:
+                expected=h.creation
+            child.stdin.close()
+            self.assertEqual(child.wait(timeout=10),0)
+            self.assertEqual(m.process_creation(int(child._handle)),expected)
+            self.assertEqual(child.poll(),0)
+        finally:
+            if child.poll() is None:
+                child.stdin.close()
+                child.wait(timeout=10)
+
+    def test_attach_wait_unknown_liveness_is_not_terminal(self):
+        child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],
+                               stdin=subprocess.PIPE)
+        try:
+            with m.Handle(child.pid) as h:
+                a=argparse.Namespace(pid=child.pid,creation=h.creation,
+                    image=Path(h.image).name,agent="fixture",cwd=self.tmp.name,
+                    notify=False,events=m.DEFAULT_EVENTS)
+            def interrupted(handle):
+                # First liveness verification already passed; the follow-up
+                # query fails and must not be interpreted as process exit.
+                handle.running=lambda: (_ for _ in ()).throw(OSError(5,"fixture"))
+                raise OSError(5,"fixture wait error")
+            with patch.object(m.Handle,"wait",interrupted),patch.object(m,"emit") as output:
+                self.assertEqual(m.attach(a),1)
+            rec=output.call_args_list[-1].args[0]
+            self.assertIsNone(rec["child_running"])
+            self.assertFalse(rec["recoverable_identity"])
+            self.assertIsNone(self.task_row(rec["task_id"])["ended"])
+        finally:
+            child.stdin.close()
+            child.wait(timeout=10)
+
+    def test_cancelled_nonzero_child_exit_retains_precedence(self):
+        for code,state in ((1,"cancelled"),(3,"execution_timeout")):
+            with self.subTest(code=code):
+                a=argparse.Namespace(agent="claude",mode="acpx",cwd=self.tmp.name,notify=False,
+                    events=m.DEFAULT_EVENTS,headless=True,structured=True,turn_hooks=False,next_turn=False,
+                    forward_output=False,args=["--","claude","exec"])
+                script="raise SystemExit("+str(code)+")"
+                def cancelled(p,a,tid):
+                    return p.wait(timeout=10),"cancelled",False
+                with patch.object(m,"command",return_value=[sys.executable,"-c",script]),patch.object(m,"structured_result",side_effect=cancelled),patch.object(m,"emit") as output:
+                    self.assertEqual(m.run(a),code)
+                rec=output.call_args_list[-1].args[0]
+                self.assertEqual((rec["exit_code"],rec["effective_exit_code"],rec["state"],rec["agent_outcome"]),
+                                 (code,code,state,"cancelled"))
+
     def test_at_most_once(self):
         tid=self.task()
         with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"history-confirmed","")) as toast:
@@ -584,6 +725,60 @@ class IntegrationTests(unittest.TestCase):
                     for stream in (p.stdin,p.stdout,p.stderr):
                         if stream is not None:
                             stream.close()
+
+    def test_repeated_attach_interruption_then_recover_same_task(self):
+        with tempfile.TemporaryDirectory() as d:
+            child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read();raise SystemExit(7)"],
+                                   cwd=d,stdin=subprocess.PIPE)
+            recovery=None
+            try:
+                with m.Handle(child.pid) as h:
+                    creation=h.creation
+                    image=Path(h.image).name
+                args=("attach","--agent","fixture","--cwd",d,"--pid",str(child.pid),
+                      "--creation",creation,"--image",image,"--mute")
+                tid=None
+                # Inject only wait failure, not a process-wide Ctrl-C signal.
+                # Each actual independent monitor exits and relinquishes identity.
+                for error,expected in (("KeyboardInterrupt()",130),("OSError(5, 'fixture wait error')",1)):
+                    inject=("import importlib.util,sys,pathlib;"
+                            "p=pathlib.Path(sys.argv.pop(1));sys.path.insert(0,str(p.parent));"
+                            "s=importlib.util.spec_from_file_location('fixture_monitor',p);"
+                            "m=importlib.util.module_from_spec(s);s.loader.exec_module(m);"
+                            "m.Handle.wait=lambda self: (_ for _ in ()).throw("+error+");"
+                            "sys.exit(m.main())")
+                    p=subprocess.run([sys.executable,"-B","-c",inject,str(SCRIPT),*args],
+                                     capture_output=True,text=True,timeout=15)
+                    self.assertEqual(p.returncode,expected,p.stderr)
+                    records=[json.loads(line) for line in p.stderr.splitlines() if line.startswith("{")]
+                    self.assertEqual(len(records),2)
+                    if tid is None:tid=records[0]["task_id"]
+                    self.assertEqual({r["task_id"] for r in records},{tid})
+                    row=status(tid)
+                    self.assertIsNone(row["ended"])
+                    self.assertEqual(row["worker_identity_state"],"gone")
+                    self.assertEqual(row["child_identity_state"],"live")
+                    self.assertEqual(row["observed_state"],"monitor_lost_child_running")
+                    self.assertEqual([e["kind"] for e in row["events"]],["monitor_interrupted:attach"])
+                    self.assertIsNone(child.poll())
+                recovery=process(*args)
+                self.assertEqual(first_id(recovery),tid)
+                child.stdin.close()
+                child.wait(timeout=10)
+                recovery.communicate(timeout=15)
+                self.assertEqual(recovery.returncode,0)
+                row=status(tid)
+                self.assertEqual((row["state"],row["exit_code"]),("process_failed",7))
+                self.assertCountEqual([e["kind"] for e in row["events"]],
+                                      ["monitor_interrupted:attach","process_failed"])
+                self.assertTrue(all(e["delivery"]=="muted" for e in row["events"]))
+            finally:
+                if child.poll() is None:
+                    child.stdin.close()
+                    child.wait(timeout=10)
+                if recovery is not None and recovery.poll() is None:
+                    recovery.terminate()
+                    recovery.communicate(timeout=10)
 
     def test_recover_lost_monitor(self):
         with tempfile.TemporaryDirectory() as d:

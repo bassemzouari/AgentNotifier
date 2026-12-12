@@ -83,3 +83,30 @@ observations, not evidence of successful execution or deliverable acceptance.
 The default status schema is 2. Consumers requiring the previous boolean and
 state vocabulary can explicitly request `status --status-schema 1`; this legacy
 projection collapses unknown observations and must not drive ownership decisions.
+
+## Interrupted observers and cancellation receipts
+
+A failed attachment wait is an observation failure, not evidence that the
+observed process has exited. The execution remains unsettled and keeps its
+PID and creation token. The monitor records a sanitized attach_wait diagnostic
+and at most one monitor_interrupted:attach event per execution. Its receipt
+reports child_running as true, false or null if the handle state cannot be
+queried; recoverable_identity is true only for a positively observed live
+child with its recorded identity. No prompt or process is replayed. An event-recording exception is reported
+as interruption_event_unverified, separately from diagnostic_persistence_failed;
+it does not prove that the event failed to commit. A later
+attachment can claim the same active task only after the previous owner is
+proven gone. If the child has already departed and no terminal evidence is
+available, the execution remains outcome-unknown; this change does not invent
+an exit code or guarantee that arbitrary orphaned executions can be recovered.
+
+Newly launched processes obtain their creation token from the original
+CPython Windows Popen handle, which remains valid after rapid exit. The
+wrapper borrows that handle without closing it or reopening a numeric PID.
+Explicit attachment still verifies the expected image and creation token.
+
+For a structured run classified as cancelled, a zero child exit code is
+preserved in exit_code, but effective_exit_code and the wrapper exit status
+are 130. Existing nonzero child codes and ACPX response-timeout precedence
+remain unchanged. A failed observer is not a cancellation request; neither
+this path nor attachment recovery terminates a child or its descendants.
