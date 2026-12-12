@@ -21,8 +21,11 @@ def git(*args):
     return subprocess.check_output(["git", "-C", str(ROOT), *args], timeout=30)
 
 
-def package(version, output):
+def package(version, output, format_number=3):
     version = store.version_name(version)
+    if type(format_number) is not int or format_number != 3:
+        raise store.StoreError("Current source requires distribution format 3")
+    names = portable.archive_inventory(format_number, version)
     output = store.safe(output)
     if output.exists():
         raise store.StoreError("Distribution already exists; no overwrite")
@@ -37,16 +40,16 @@ def package(version, output):
     with tempfile.TemporaryDirectory(prefix="agent-notifier-package-") as directory:
         source = Path(directory) / "bundle"
         source.mkdir()
-        for name in portable.FILES:
+        for name in names:
             path = source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             if name != "bin/agent-toast.exe":
                 path.write_bytes(git("show", commit + ":" + name))
         subprocess.run([sys.executable, str(source / "scripts/build_toast.py")],
                        cwd=source, check=True, timeout=60)
-        metadata = {"format": 2, "version": version, "commit": commit,
+        metadata = {"format": format_number, "version": version, "commit": commit,
                     "platform": "windows-x64",
-                    "files": {name: store.hash_file(source / name) for name in portable.FILES}}
+                    "files": {name: store.hash_file(source / name) for name in names}}
         store.atomic_json(source / portable.MANIFEST, metadata)
         portable.verify_bundle(source)
         portable.dependencies(source)
@@ -55,7 +58,7 @@ def package(version, output):
             with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".bundle-", delete=False) as stream:
                 temp = Path(stream.name)
             with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                for name in sorted((*portable.FILES, portable.MANIFEST)):
+                for name in sorted((*names, portable.MANIFEST)):
                     entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
                     entry.compress_type = zipfile.ZIP_DEFLATED
                     archive.writestr(entry, (source / name).read_bytes())
@@ -66,16 +69,17 @@ def package(version, output):
             if temp is not None and temp.exists():
                 temp.unlink()
     return {"archive": str(output), "sha256": digest, "version": version,
-            "commit": commit, "files": len(portable.FILES) + 1}
+            "commit": commit, "files": len(names) + 1}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--format",type=int,choices=(3,),default=3)
     a = parser.parse_args()
     try:
-        print(json.dumps(package(a.version, a.output)))
+        print(json.dumps(package(a.version, a.output, a.format)))
         return 0
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({"error": str(exc) if isinstance(exc, store.StoreError)

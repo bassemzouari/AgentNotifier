@@ -9,11 +9,18 @@ task/event store, and shows a Windows notification. Substantive tasks notify
 by default; routine diagnostics and explicitly muted tasks do not.
 
 It has no network code, telemetry or cloud service, and it does not store
-prompt or response text.
+prompt or response text in its task/event registry. Optional agent processes
+manage their own provider traffic and local history. Restricted cooperative
+execution passes a caller-supplied prompt through private pipes and a temporary
+ACPX workspace; that workspace may contain provider-managed history.
 
 ## Status
 
-v0.8.1 is a pre-1.0 maintenance release for Windows 11 x64.
+v0.8.1 remains the supported pre-1.0 public release for Windows 11 x64.
+This branch prepares v0.8.2-rc.1, a release candidate consolidating
+opt-in ownership, cancellation, reconciliation and native observation history.
+The candidate is not the latest supported release; the new commands below
+require the candidate, not the v0.8.1 download.
 The wrapper, native hooks and recovery task run daily on the maintainer's
 Windows 11 workstation, and each release archive is installed and tested in a
 disposable location. Hosted CI builds and tests on Windows Server 2022 and 2025. Read [Limitations](#limitations) before relying on it.
@@ -39,6 +46,69 @@ change the child exit code or cause a retry. The option does not change process
 ownership, lifetime, notifications, or containment. Metrics are local receipt
 metadata, not persisted in the task database or sent to a service. Normal
 invocations and detached queue execution are unchanged.
+
+### Opt-in local execution ownership (development)
+
+For independent headless native commands, `run-owned` explicitly owns the
+new local process tree. Redirect both stdout and stderr. An unrelated process,
+attached task or persistent ACPX session is not a cancellation target.
+
+    python $n run-owned --agent fixture --cwd $project -- -c "import time; time.sleep(30)" > fixture.out 2> fixture.err
+    python $n cancel-owned TASK_ID
+    python $n cancel-owned TASK_ID --force
+
+The force command requests termination by the original owner. It does not
+prove completion; inspect the final receipt and status. This mode may kill
+lingering local descendants when the root or monitor exits. It is not
+graceful provider cancellation, an isolation sandbox or a remote-service
+shutdown guarantee. See [ownership limits](docs/architecture.md#opt-in-owned-local-execution-trees).
+
+### Restricted cooperative ACPX cancellation (development)
+
+The new receipt-only mode uses a disposable workspace and the qualified
+installed Copilot ACPX runtime. It accepts a prompt file and an explicit
+response timeout; the project path is only a registry label.
+
+    python $n run-cooperative --agent copilot --cwd $project --file $promptFile --timeout 120
+    python $n cancel-turn TASK_ID --request-id REQUEST_ID
+    python $n cancel-turn TASK_ID --request-id REQUEST_ID --graceful
+    python $n cancel-turn TASK_ID --request-id REQUEST_ID --force
+    python $n interruption-plan
+
+The first cancel command previews. Graceful and force requests are explicit;
+force is available only after a graceful claim, never automatic. Inspect
+the final receipt and status to distinguish provider outcome from local
+termination and cleanup. This interface is not intended for persistent
+sessions, tool-using coding workloads, or forwarding the agent answer.
+See [architecture](docs/architecture.md#restricted-cooperative-acpx-turns-development).
+
+### Explicit interruption reconciliation (development)
+
+Preview lost monitor records and native lifecycle inconsistencies before
+reconciling an exact reviewed snapshot.
+
+    python $n interruption-plan
+    python $n native-interruption-plan
+    python $n reconcile monitor TASK_ID
+    python $n reconcile monitor TASK_ID --apply --expect REVIEW_HASH
+    python $n reconcile native SESSION_ID
+    python $n reconcile native SESSION_ID --apply --expect REVIEW_HASH
+
+Reconciliation closes an abandoned monitoring record, not an external
+provider session. Native repair requires already-persisted exact current-turn
+terminal evidence. Live or uncertain identities, stale snapshots and
+ambiguous native records are refused. No replay or new toast is sent.
+See [architecture](docs/architecture.md#explicit-interruption-reconciliation-development).
+
+### Native observation history (development)
+
+    python $n native-observation-plan --limit 100
+
+Inspect current and superseded native observations and prior provider
+reconciliation receipts without changing the database. Active flags describe
+observations, not confirmed process or session liveness. Correlated late
+terminal observations for older stable turns do not send new notifications
+or alter newer turns. This command does not waive maintenance guards.
 
 ## Requirements
 
@@ -79,7 +149,12 @@ only for the integrations that use them.
    scheduled tasks or services.
 
 Upgrades, rollback and decommissioning are covered in
-[portable installation](docs/portable-installation.md).
+[portable installation](docs/portable-installation.md). The release candidate
+uses distribution format 3. Existing managed format-1 installations require
+an explicit [bootstrap migration](docs/versioned-runtime.md#extended-payload-inventory-and-bootstrap-migration)
+during a quiescent maintenance window; a normal stage operation refuses an
+incompatible bootstrap. New users can install the candidate into a separate
+disposable root without changing existing hooks or the supported runtime.
 
 ## Use
 

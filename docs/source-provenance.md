@@ -82,3 +82,16 @@ are preserved. Public visibility was separately reviewed for v0.8.0.
 Owner confirmation and license choice are recorded. The owner authorized
 public publication on 2026-12-09; v0.8.0 is the first public release. See
 [public readiness](public-readiness.md) for the final review.
+
+
+## v0.8.2 candidate additions
+
+The ownership implementation uses documented Windows Job Object, process
+creation and standard-handle APIs through Python ctypes. The restricted
+cooperative bridge imports the user-installed ACPX public runtime API using
+its qualified version. The source-only Codex evidence experiment uses the
+installed CLI's public app-server metadata RPCs. These are API consumers;
+provider implementations, npm dependencies, histories and authentication
+materials are not included in the distribution. No new bundled third-party
+runtime or license is introduced by this candidate. The experiments contain
+synthetic fixtures; actual acceptance receipts and databases stay private.

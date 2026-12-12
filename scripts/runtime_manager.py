@@ -11,7 +11,7 @@ import tempfile
 
 from runtime_store import (
     BOOTSTRAP, FILES, MARKER, StoreError, atomic_json, hash_file, locked,
-    pointer, safe, verify_release, verify_root, version_name,
+    pointer, safe, verify_release, verify_root, version_name, release_inventory,
 )
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -45,21 +45,32 @@ def initialize(root: Path, source: Path | None = None):
     return {"initialized": True}
 
 
-def stage(root: Path, version: str, source: Path = SOURCE):
+def require_release_support(root, release_format):
+    release_inventory(release_format)
+    if release_format == 2:
+        # The installed dispatcher must load the qualified new helper, not
+        # merely a newer manager that can inspect a format the helper rejects.
+        if hash_file(root / "bin/_agent_runtime.py") != hash_file(SOURCE / "scripts/runtime_store.py"):
+            raise StoreError("Bootstrap inventory migration required")
+
+
+def stage(root: Path, version: str, source: Path = SOURCE, release_format=2):
     version = version_name(version)
     with locked(root) as root:
+        names = release_inventory(release_format)
+        require_release_support(root, release_format)
         target = safe(root / "releases" / version)
         source = safe(source)
         temp = Path(tempfile.mkdtemp(prefix=".stage-", dir=root / "releases"))
         try:
             (temp / "bin").mkdir()
-            for name in FILES:
+            for name in names:
                 original = safe(source / "bin" / name)
                 shutil.copyfile(original, temp / "bin" / name)
             manifest = {
-                "format": 1,
+                "format": release_format,
                 "version": version,
-                "files": {name: hash_file(temp / "bin" / name) for name in FILES},
+                "files": {name: hash_file(temp / "bin" / name) for name in names},
             }
             atomic_json(temp / "manifest.json", manifest)
             if target.exists():
@@ -81,7 +92,8 @@ def activate(root: Path, version: str, expected_generation: int):
         old = pointer(root)
         if old["generation"] != expected_generation:
             raise StoreError("Activation generation changed; inspect status")
-        verify_release(root, version)
+        _, manifest = verify_release(root, version)
+        require_release_support(root, manifest["format"])
         if old["current"] == version:
             return old
         # Ensure rollback target remains intact before changing the pointer.
@@ -100,7 +112,8 @@ def rollback(root: Path, expected_generation: int):
             raise StoreError("Activation generation changed; inspect status")
         if old["previous"] is None:
             raise StoreError("No previous runtime to restore")
-        verify_release(root, old["previous"])
+        _, manifest = verify_release(root, old["previous"])
+        require_release_support(root, manifest["format"])
         # A damaged current release must not prevent returning to a verified one.
         new = {"generation": old["generation"] + 1,
                "current": old["previous"], "previous": old["current"]}
@@ -115,7 +128,8 @@ def status(root: Path):
     for path in sorted((root / "releases").iterdir()):
         if not path.name.startswith(".stage-"):
             try:
-                verify_release(root, path.name)
+                _, manifest = verify_release(root, path.name)
+                require_release_support(root, manifest["format"])
                 releases[path.name] = "verified"
             except (OSError, ValueError, KeyError, TypeError):
                 releases[path.name] = "invalid"
@@ -132,6 +146,7 @@ def main():
     sub.add_parser("status")
     p = sub.add_parser("stage")
     p.add_argument("version")
+    p.add_argument("--release-format",type=int,choices=(2,),default=2)
     p = sub.add_parser("activate")
     p.add_argument("version")
     p.add_argument("--expect-generation", type=int, required=True)
@@ -142,7 +157,7 @@ def main():
         if a.command == "init":
             result = initialize(a.root)
         elif a.command == "stage":
-            result = stage(a.root, a.version)
+            result = stage(a.root, a.version, release_format=a.release_format)
         elif a.command == "activate":
             result = activate(a.root, a.version, a.expect_generation)
         elif a.command == "rollback":

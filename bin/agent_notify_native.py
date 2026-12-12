@@ -46,6 +46,13 @@ def schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS scoped_observer_events(
         session TEXT NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL,
         task_id TEXT NOT NULL, PRIMARY KEY(session,turn,kind))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS native_superseded_observations(
+        session TEXT NOT NULL, sequence INTEGER NOT NULL, agent TEXT NOT NULL,
+        token TEXT, started TEXT, updated TEXT NOT NULL, superseded TEXT NOT NULL,
+        successor_sequence INTEGER NOT NULL, PRIMARY KEY(session,sequence))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS native_late_terminals(
+        session TEXT NOT NULL, sequence INTEGER NOT NULL, identity TEXT NOT NULL,
+        kind TEXT NOT NULL, observed TEXT NOT NULL, PRIMARY KEY(session,sequence,kind))""")
     db.execute("""CREATE TABLE IF NOT EXISTS native_turn_ids(
         session TEXT NOT NULL, identity TEXT NOT NULL, sequence INTEGER NOT NULL,
         PRIMARY KEY(session,identity))""")
@@ -199,6 +206,27 @@ def scoped_observer_active(db,agent,owner):
     return bool(row and row["agent"]==agent and row["mode"] in ("native","acpx")
                 and row["ended"] is None and live_worker(row["worker_pid"],row["worker_creation"]))
 
+def preserve_superseded(db,row,stamp,sequence):
+    """Preserve the old observation, not a claim that the old turn ended."""
+    if row and row["active"]==1:
+        db.execute("""INSERT INTO native_superseded_observations VALUES(?,?,?,?,?,?,?,?)""",
+                   (row["id"],row["sequence"],row["agent"],row["token"],row["started"],
+                    row["updated"],stamp,sequence))
+
+
+def retain_late_terminal(db,sid,sequence,identity,agent,kind,stamp):
+    if kind not in TERMINAL:return
+    old=db.execute("""SELECT agent,token FROM native_superseded_observations
+        WHERE session=? AND sequence=?""",(sid,sequence)).fetchone()
+    mapping=db.execute("SELECT identity FROM native_turn_ids WHERE session=? AND sequence=?",
+                       (sid,sequence)).fetchall()
+    if old is not None and old["agent"]==agent and old["token"]==identity and [r[0] for r in mapping]==[identity]:
+        # Only the existing unique stable identity can correlate an old turn.
+        # This is not a native event claim and cannot trigger observer recovery.
+        db.execute("INSERT OR IGNORE INTO native_late_terminals VALUES(?,?,?,?,?)",
+                   (sid,sequence,identity,kind,stamp))
+
+
 def handle(agent,event,x):
     # Explicit user environment mute remains global. Legacy wrappers without
     # a task identity retain their original behavior for upgrade compatibility.
@@ -227,12 +255,14 @@ def handle(agent,event,x):
                 prior=db.execute("SELECT sequence FROM native_turn_ids WHERE session=? AND identity=?",
                                  (sid,turn_identity)).fetchone()
                 if prior and (not row or prior["sequence"]!=row["sequence"]):
-                    return  # delayed event from an already observed older turn
+                    retain_late_terminal(db,sid,prior["sequence"],turn_identity,agent,kind,stamp)
+                    return  # never alter the current turn or notify from an older turn
         if kind=="start":
             if row and turn_identity is not None and row["token"]==turn_identity: return
             # A duplicate start without a token during an active turn is not a new turn.
             if row and turn_identity is None and row["active"]: return
             sequence=(row["sequence"] if row else 0)+1
+            preserve_superseded(db,row,stamp,sequence)
             db.execute("""INSERT INTO native_sessions(id,agent,project,sequence,token,active,started,updated)
                 VALUES(?,?,?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET
                 project=excluded.project,sequence=excluded.sequence,token=excluded.token,
@@ -296,11 +326,104 @@ def preference(a):
         else:
             db.execute("INSERT OR REPLACE INTO notification_preferences VALUES(?,?,?)",(a.scope,key,"mute"))
     print(json.dumps({"scope":a.scope,"key":key,"mode":a.mode}))
+def table_exists(db,name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone() is not None
+
+
+def current_observation(db,row):
+    result={"observation_state":"awaiting_terminal_observation" if row["active"] else "inactive_observation_unverified",
+            "session_liveness":"not_established"}
+    events=[r[0] for r in db.execute("SELECT kind FROM native_events WHERE session=? AND turn=?",
+                                    (row["id"],str(row["sequence"]))) if r[0] in TERMINAL]
+    provider=None
+    if table_exists(db,"native_provider_reconciliations"):
+        provider=db.execute("""SELECT provider,provider_version,turn_identity,terminal_status,started_at,completed_at
+            FROM native_provider_reconciliations WHERE session_id=? AND sequence=?""",
+            (row["id"],row["sequence"])).fetchone()
+    if row["active"]:
+        if events or provider is not None:
+            result["observation_state"]="active_flag_conflicts_with_terminal_evidence"
+        return result
+    if provider is not None:
+        proof=dict(provider)
+        if (row["agent"]!=proof["provider"] or row["token"]!=proof["turn_identity"]
+                or proof["terminal_status"] not in ("completed","failed","interrupted")
+                or type(proof["completed_at"]) is not int or proof["completed_at"]<=0 or events):
+            result["observation_state"]="conflicting_terminal_evidence"
+        else:
+            result.update(observation_state="provider_terminal_reconciled",provider_evidence=proof)
+    elif len(events)==1:
+        result.update(observation_state="terminal_hook_observed",terminal_kind=events[0])
+    elif len(events)>1:
+        result["observation_state"]="conflicting_terminal_evidence"
+    return result
+
+
+def superseded_observation(db,row):
+    value=dict(row)
+    events=[dict(r) for r in db.execute("""SELECT identity,kind,observed FROM native_late_terminals
+        WHERE session=? AND sequence=? ORDER BY kind""",(row["session"],row["sequence"]))]
+    if any(e["identity"]!=row["token"] or e["kind"] not in TERMINAL for e in events):
+        state="conflicting_terminal_evidence"
+    elif len(events)==1:state="late_terminal_observed"
+    elif len(events)>1:state="conflicting_terminal_evidence"
+    else:state="superseded_without_terminal"
+    value.update(observation_state=state,session_liveness="not_established",late_terminal_evidence=events)
+    return value
+
+
+def observation_plan(a):
+    """Read-only bounded observation report; no liveness or maintenance assertion."""
+    if not 1<=a.limit<=1000:raise ValueError("Invalid observation limit")
+    result={"current":[],"superseded":[],"provider_repairs":[],"current_count":0,"superseded_count":0,
+            "provider_repair_count":0,"registry_schema":"absent","history_schema":"absent",
+            "active_flag_count":0,"changed":False,"session_liveness":"not_established"}
+    if DB.exists():
+        db=sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=5)
+        db.row_factory=sqlite3.Row
+        try:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            current_tables=[table_exists(db,name) for name in ("native_sessions","native_events")]
+            if any(current_tables) and not all(current_tables):
+                raise ValueError("Incomplete native observation registry")
+            if all(current_tables):
+                result["registry_schema"]="present"
+                result["current_count"]=db.execute("SELECT count(*) FROM native_sessions").fetchone()[0]
+                result["active_flag_count"]=db.execute("SELECT count(*) FROM native_sessions WHERE active=1").fetchone()[0]
+                for row in db.execute("""SELECT * FROM native_sessions ORDER BY active DESC,updated DESC,id LIMIT ?""",(a.limit,)):
+                    result["current"].append({"session":row["id"],"sequence":row["sequence"],"agent":row["agent"],
+                                              "active_flag":row["active"],**current_observation(db,row)})
+            history_tables=[table_exists(db,name) for name in ("native_superseded_observations","native_late_terminals")]
+            if any(history_tables) and not all(history_tables):
+                raise ValueError("Incomplete superseded observation registry")
+            if all(history_tables):
+                result["history_schema"]="present"
+                result["superseded_count"]=db.execute("SELECT count(*) FROM native_superseded_observations").fetchone()[0]
+                result["superseded"]=[superseded_observation(db,row) for row in db.execute(
+                    "SELECT * FROM native_superseded_observations ORDER BY superseded DESC,session,sequence LIMIT ?",(a.limit,))]
+            if table_exists(db,"native_provider_reconciliations"):
+                result["provider_repair_count"]=db.execute("SELECT count(*) FROM native_provider_reconciliations").fetchone()[0]
+                result["provider_repairs"]=[dict(r) for r in db.execute("""SELECT session_id,sequence,provider,
+                    provider_version,turn_identity,terminal_status,started_at,completed_at,reconciled
+                    FROM native_provider_reconciliations ORDER BY reconciled DESC,session_id,sequence LIMIT ?""",(a.limit,))]
+        finally:db.close()
+    result["truncated"]=(len(result["current"])<result["current_count"] or
+                         len(result["superseded"])<result["superseded_count"] or
+                         len(result["provider_repairs"])<result["provider_repair_count"])
+    print(json.dumps(result,ensure_ascii=True))
+    return 0
+
+
 def status(a):
     with connection() as db:
         rows=[dict(r) for r in db.execute("SELECT * FROM native_sessions ORDER BY updated DESC LIMIT ?",(max(1,min(500,a.limit)),))]
         for r in rows:
             r["enabled"]=policy_enabled(db,r["agent"],r["id"]) and not r["next_mute"]
+            r.update(current_observation(db,r))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='native_reconciliations' AND type='table'").fetchone():
+                receipt=db.execute("SELECT * FROM native_reconciliations WHERE session_id=? AND sequence=?",(r["id"],r["sequence"])).fetchone()
+                if receipt is not None:r["reconciliation"]=dict(receipt)
             r["events"]=[dict(e) for e in db.execute("SELECT turn,kind,observed,delivery,duration FROM native_events WHERE session=? ORDER BY observed DESC LIMIT 20",(r["id"],))]
         prefs=[dict(r) for r in db.execute("SELECT * FROM notification_preferences")]
     print(json.dumps({"sessions":rows,"preferences":prefs},ensure_ascii=True))

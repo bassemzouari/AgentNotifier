@@ -60,7 +60,7 @@ def verify(archive, expected_digest, expected_commit=None, source_repo=None):
         entries = z.infolist()
         names = [item.filename for item in entries]
         # Reject all unknown and duplicate names before reading the manifest.
-        allowed = set(portable.FILES) | {portable.MANIFEST}
+        allowed = set(portable.BRIDGE_FILES) | {portable.MANIFEST}
         if (len(names) != len(set(names)) or not set(names) <= allowed
                 or portable.MANIFEST not in names):
             raise ValueError("Archive inventory mismatch")
@@ -106,7 +106,7 @@ def verify(archive, expected_digest, expected_commit=None, source_repo=None):
         metadata = tomllib.loads(z.read("pyproject.toml").decode("utf-8"))
         if metadata["project"]["version"] != normalized:
             raise ValueError("Project and distribution versions differ")
-        if manifest["format"] == 2:
+        if manifest["format"] in (2,3):
             project = metadata["project"]
             if project.get("license") != "MIT" or project.get("license-files") != list(portable.LEGAL_FILES):
                 raise ValueError("Missing MIT license metadata")

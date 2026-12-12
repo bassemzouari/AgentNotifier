@@ -12,6 +12,17 @@ import tempfile
 import time
 
 FILES = ("agent-notify.py", "agent_notify_native.py", "agent-toast.exe")
+BRIDGE_FILES = FILES + ("agent_notify_acpx.mjs",)
+
+
+def release_inventory(format_number):
+    if type(format_number) is not int:
+        raise StoreError("Invalid runtime release format")
+    if format_number == 1:
+        return FILES
+    if format_number == 2:
+        return BRIDGE_FILES
+    raise StoreError("Unsupported runtime release format")
 BOOTSTRAP = ("agent-notify.py", "agent_notify_native.py", "_agent_runtime.py")
 MARKER = "agent-notifier-install.json"
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?")
@@ -106,14 +117,15 @@ def verify_release(root: Path, version: str):
     version = version_name(version)
     release = safe(root / "releases" / version)
     metadata = read_json(release / "manifest.json")
-    if set(metadata) != {"format", "version", "files"} or type(metadata["format"]) is not int or metadata["format"] != 1 or metadata["version"] != version:
+    if set(metadata) != {"format", "version", "files"} or metadata["version"] != version:
         raise StoreError("Invalid release manifest")
+    names = release_inventory(metadata["format"])
     directory = safe(release / "bin")
-    if {p.name for p in directory.iterdir()} != set(FILES):
+    if {p.name for p in directory.iterdir()} != set(names):
         raise StoreError("Unexpected release files")
     if {p.name for p in release.iterdir()} != {"bin", "manifest.json"}:
         raise StoreError("Unexpected release entries")
-    validate_hashes(directory, FILES, metadata["files"])
+    validate_hashes(directory, names, metadata["files"])
     return release, metadata
 
 
@@ -187,4 +199,6 @@ def file_lock(path: Path):
 def locked(root: Path):
     root = verify_root(root)
     with file_lock(root / "install.lock"):
-        yield root
+        # A bootstrap migration can change the helper/marker between the
+        # first check and acquisition. Never mutate a partially migrated root.
+        yield verify_root(root)

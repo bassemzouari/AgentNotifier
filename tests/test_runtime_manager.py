@@ -44,7 +44,7 @@ print(json.dumps({{"state":os.environ["AGENT_NOTIFIER_STATE_DIR"],
         (self.source / "bin" / store.FILES[2]).write_bytes(label.encode())
 
     def stage(self, version):
-        return m.stage(self.root, version, self.source)
+        return m.stage(self.root, version, self.source, release_format=1)
 
     def invoke(self, name="agent-notify.py", *args):
         env = dict(os.environ, AGENT_NOTIFIER_STATE_DIR=str(self.base / "wrong-state"))
@@ -75,6 +75,16 @@ print(json.dumps({{"state":os.environ["AGENT_NOTIFIER_STATE_DIR"],
         hook = self.invoke("agent_notify_native.py", "hook", "claude", "Stop")
         self.assertEqual(hook.returncode, 0)
         self.assertEqual(json.loads(hook.stdout), {})
+
+    def test_current_source_stage_defaults_to_extended_inventory(self):
+        with self.assertRaises(OSError):
+            m.stage(self.root,"0.8.2-rc.1",self.source)
+        self.assertFalse((self.root/"releases/0.8.2-rc.1").exists())
+        (self.source/"bin/agent_notify_acpx.mjs").write_bytes(b"export {};")
+        m.stage(self.root,"0.8.2-rc.1",self.source)
+        _,manifest=m.verify_release(self.root,"0.8.2-rc.1")
+        self.assertEqual(manifest["format"],2)
+        self.assertIn("agent_notify_acpx.mjs",manifest["files"])
 
     def test_stage_idempotent_and_collision_refused(self):
         self.assertTrue(self.stage("0.2.0-dev.1")["staged"])

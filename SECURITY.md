@@ -30,12 +30,20 @@ transcripts, task databases, personal paths or unredacted backups.
 ## Security model
 
 - AgentNotifier runs as the current user, needs no administrator rights and
-  has no network code. It does not store prompt or response text.
+  has no independent telemetry or cloud service. The task/event registry
+  does not store prompt or response text. Optional agent processes retain
+  their own provider traffic and history. The candidate's cooperative mode
+  passes prompt data through private pipes and a temporary ACPX workspace;
+  that workspace can contain provider-managed history and may remain after
+  an interrupted supervisor. Protect it as private state.
 - Native hook payloads are untrusted input. The observer never executes
   commands or grants permissions based on payload content. Child processes are
   started with explicit argument arrays.
 - The wrapper grants no agent permissions. Each agent's own permission,
-  sandbox and authentication settings stay in force.
+  sandbox and authentication settings stay in force. A Windows Job Object
+  limits local process lifetime, not filesystem/network access or remote
+  provider execution. The restricted cooperative candidate mode does not
+  expose filesystem or terminal callbacks, but is not a security sandbox.
 - Other processes running as the same Windows user are outside the trust
   boundary: they can already read and change the runtime and its database.
 - Installation changes no agent configuration, registry keys or scheduled

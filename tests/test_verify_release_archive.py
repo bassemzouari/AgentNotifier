@@ -40,6 +40,16 @@ class VerifyArchiveTests(unittest.TestCase):
                 if extra:
                     z.writestr(extra,b"unexpected")
         return hashlib.sha256(self.path.read_bytes()).hexdigest()
+    def test_current_packager_cannot_select_legacy_distribution(self):
+        import inspect
+        import package_release as builder
+        self.assertEqual(inspect.signature(builder.package).parameters["format_number"].default,3)
+        with patch.object(builder,"git") as git_call:
+            with self.assertRaisesRegex(ValueError,"requires distribution format 3"):
+                builder.package("0.8.2-rc.1",self.path,format_number=2)
+            git_call.assert_not_called()
+        self.assertFalse(self.path.exists())
+
     def test_valid_archive_without_executing(self):
         digest=self.build()
         with patch.object(v.subprocess,"check_output") as call:
@@ -106,6 +116,19 @@ class VerifyArchiveTests(unittest.TestCase):
     def test_licensed_inventory_requires_both_legal_files(self):
         del self.files["NOTICE"]
         del self.manifest["files"]["NOTICE"]
+        with self.assertRaises(ValueError):
+            v.verify(self.path,self.build())
+
+    def test_extended_inventory_and_legacy_format_are_distinct(self):
+        for name in set(v.portable.BRIDGE_FILES)-set(v.portable.FILES):
+            self.files[name]=b"bridge fixture"
+        self.manifest["files"]={n:hashlib.sha256(b).hexdigest() for n,b in self.files.items()}
+        with self.assertRaises(ValueError):
+            v.verify(self.path,self.build())
+        self.manifest["format"]=3
+        self.assertTrue(v.verify(self.path,self.build())["verified"])
+        del self.files["bin/agent_notify_acpx.mjs"]
+        del self.manifest["files"]["bin/agent_notify_acpx.mjs"]
         with self.assertRaises(ValueError):
             v.verify(self.path,self.build())
 

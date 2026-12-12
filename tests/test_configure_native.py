@@ -1,5 +1,4 @@
 """Configuration acceptance uses synthetic home/runtime directories only."""
-import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -9,10 +8,9 @@ import unittest
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/configure_native.py"
-spec = importlib.util.spec_from_file_location("configure_native", SCRIPT)
-m = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = m
-spec.loader.exec_module(m)
+# Share the canonical module with migration tests; do not replace sys.modules.
+sys.path.insert(0,str(SCRIPT.parent))
+import configure_native as m
 
 
 class ConfigureTests(unittest.TestCase):

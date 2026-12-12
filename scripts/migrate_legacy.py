@@ -118,7 +118,7 @@ def adapt_legacy(name, raw):
     return result
 
 
-def prepare(root, version, source=SOURCE):
+def prepare(root, version, source=SOURCE, release_format=2):
     version = store.version_name(version)
     if version == LEGACY:
         raise store.StoreError("Legacy version name is reserved")
@@ -140,9 +140,9 @@ def prepare(root, version, source=SOURCE):
             raw = path.read_bytes()
             config.atomic_write(original / name, raw, acl_source=path)
             (adapted / "bin" / name).write_bytes(adapt_legacy(name, raw))
-        manager.stage(staged, LEGACY, adapted)
+        manager.stage(staged, LEGACY, adapted, release_format=1)
         shutil.rmtree(adapted)
-        manager.stage(staged, version, source)
+        manager.stage(staged, version, source, release_format=release_format)
         # Start on the exact legacy bytes; activate the candidate separately.
         manager.activate(staged, LEGACY, 0)
         snapshot(db, temp / "tasks.before.sqlite3")
@@ -207,7 +207,8 @@ def items(staged, candidate):
     paths = []
     for version in (LEGACY, candidate):
         prefix = "releases/" + version
-        paths.extend(prefix + "/bin/" + name for name in store.FILES)
+        _, manifest = store.verify_release(staged, version)
+        paths.extend(prefix + "/bin/" + name for name in store.release_inventory(manifest["format"]))
         paths.append(prefix + "/manifest.json")
     paths.extend(("current.json", store.MARKER, "bin/_agent_runtime.py"))
     paths.extend("bin/" + name for name in ENTRYPOINTS)
@@ -238,7 +239,8 @@ def preflight(root, data, staged):
                 if set(p.name for p in directory.iterdir()) - {"bin", "manifest.json"}:
                     raise store.StoreError("Unexpected existing release entries")
                 binary = store.safe(directory / "bin")
-                if binary.exists() and set(p.name for p in binary.iterdir()) - set(store.FILES):
+                _, manifest = store.verify_release(staged, version)
+                if binary.exists() and set(p.name for p in binary.iterdir()) - set(store.release_inventory(manifest["format"])):
                     raise store.StoreError("Unexpected existing release files")
 
 

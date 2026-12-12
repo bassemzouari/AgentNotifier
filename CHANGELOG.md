@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+## 0.8.2-rc.1 (2026-12-12)
+
+Release candidate for opt-in execution ownership and recovery. v0.8.1 remains
+the supported public release. The candidate requires the complete format-3
+distribution and an explicit maintenance migration for older bootstraps.
+
+- Preserve superseded unresolved native observations and uniquely correlated late stable-turn evidence. Add a read-only observation report with historical provider receipts; distinguish lifecycle observations from actual session liveness without changing maintenance admission.
+
+- Add explicit reviewed-snapshot interruption reconciliation for departed monitors and exact persisted native terminal-flag inconsistencies. Preserve provider uncertainty, deduplication history, audit receipts and retention exclusions; no replay, notification resend or automatic retirement.
+
+- Add restricted one-shot cooperative ACPX supervisor and durable exact-request cancellation registry; separate provider evidence, force authorization, local termination and verified cleanup. Add read-only interruption assessment. Restricted receipt-only candidate mode; general tool-using and persistent-session cancellation remain unsupported.
+
+- Add strict extended runtime inventory and format-3 distribution support for the experimental ACPX bridge. Explicit journaled bootstrap migration preserves legacy release rollback and refuses unexpected bytes or unsettled work.
+
+- Add opt-in headless native local execution trees with creation-time Windows Job Object ownership, exact-task forced cancellation requests, observed descendant cleanup and conservative interruption reporting. Redirected output only; no persistent ACPX or attached-process termination.
+
+- Preserve attached task identity and unsettled state when the monitor is interrupted or its wait fails. Deduplicate interruption events and report unknown child liveness explicitly.
+- Return wrapper exit code 130 for a structured cancellation with a zero child exit code; preserve the actual child exit code and existing nonzero exit precedence.
+- Read launched process identity from its retained Windows process handle, including rapid exit, without reopening the PID.
+
 ## 0.8.1 (2026-12-12)
 
 Pre-1.0 maintenance release with an explicit status output contract change.
@@ -142,7 +164,7 @@ Private portable distribution candidate. Not a stable or public release.
 - Reject delayed events for previously observed stable turn identities.
 - Add fixture-only installer, ACL, process locking and lifecycle regressions.
 
-## 0.1.0 — source baseline
+## 0.1.0 â€” source baseline
 
 - Extract the existing local notification engine and verified OpenCode template.
 - Isolate test state and add a repeatable Windows helper build.

@@ -31,6 +31,8 @@ jobs:
         run: python scripts/build_toast.py
       - name: Run isolated tests
         run: python -m unittest discover -s tests -v
+      - name: Test native provider metadata experiment
+        run: python -m unittest discover -s experiments/native-provider-evidence -v
       - name: Accept real registry retirement on disposable hosted runner
         env:
           AGENT_NOTIFIER_HOSTED_REGISTRY_TEST: '1'
@@ -45,5 +47,8 @@ jobs:
           $output = python scripts/package_release.py --version $version --output dist/ci-release.zip
           if ($LASTEXITCODE -ne 0) { throw 'Package build failed' }
           $package = $output | Select-Object -Last 1 | ConvertFrom-Json
+          if ($package.files -ne 33) { throw "Expected extended distribution inventory" }
+          python -c "import json,zipfile; z=zipfile.ZipFile('dist/ci-release.zip'); m=json.loads(z.read('distribution.json')); assert m['format']==3; assert 'bin/agent_notify_acpx.mjs' in m['files']; assert 'scripts/migrate_bootstrap.py' in m['files']"
+          if ($LASTEXITCODE -ne 0) { throw "Extended inventory validation failed" }
           python scripts/verify_release_archive.py dist/ci-release.zip --sha256 $package.sha256 --commit $package.commit --source-repo .
           if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed' }
