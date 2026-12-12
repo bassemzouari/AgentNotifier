@@ -87,7 +87,7 @@ def connection():
         db.close()
 
 class Handle:
-    def __init__(self,pid):
+    def __init__(self,pid,*,query_image=True):
         self.h = K.OpenProcess(0x101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
         if not self.h:
             raise OSError(C.get_last_error(), "OpenProcess")
@@ -96,11 +96,13 @@ class Handle:
             if not K.GetProcessTimes(self.h, *(C.byref(t) for t in times)):
                 raise OSError(C.get_last_error(), "GetProcessTimes")
             self.creation = str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
-            buf = C.create_unicode_buffer(32768)
-            size = W.DWORD(len(buf))
-            if not K.QueryFullProcessImageNameW(self.h, 0, buf, C.byref(size)):
-                raise OSError(C.get_last_error(), "QueryFullProcessImageNameW")
-            self.image = buf.value
+            self.image = None
+            if query_image:
+                buf = C.create_unicode_buffer(32768)
+                size = W.DWORD(len(buf))
+                if not K.QueryFullProcessImageNameW(self.h, 0, buf, C.byref(size)):
+                    raise OSError(C.get_last_error(), "QueryFullProcessImageNameW")
+                self.image = buf.value
         except BaseException:
             self.close()
             raise
@@ -964,7 +966,9 @@ def queue_worker_state(pid,creation):
     if type(pid) is not int or pid <= 0 or not creation:
         return "unknown"
     try:
-        with Handle(pid) as worker:
+        # A terminated process can retain a signaled handle and creation token
+        # while its executable-image query is no longer available.
+        with Handle(pid,query_image=False) as worker:
             return "live" if worker.creation == creation and worker.running() else "gone"
     except OSError as exc:
         # OpenProcess returns ERROR_INVALID_PARAMETER for a nonexistent PID.
@@ -1567,14 +1571,15 @@ def history_plan(a):
     emit(result)
     return 0
 
-def process_matches(pid,creation):
-    if pid is None or creation is None:
-        return False
-    try:
-        with Handle(pid) as h:
-            return h.creation==creation and h.running()
-    except OSError:
-        return False
+class AttachOwnerUnverified(ValueError):
+    """The existing monitor may still own the execution."""
+
+
+def observed_child_identity(pid,creation):
+    if pid is None and creation is None:
+        return "not_registered"
+    state=queue_worker_state(pid,creation)
+    return "unknown" if state=="unowned" else state
 
 def register_attach(a,h):
     with Handle(os.getpid()) as worker, connection() as db:
@@ -1582,14 +1587,22 @@ def register_attach(a,h):
         existing=db.execute("SELECT * FROM tasks WHERE pid=? AND creation=? AND ended IS NULL",
                             (a.pid,h.creation)).fetchone()
         if existing:
-            if process_matches(existing["worker_pid"],existing["worker_creation"]):
+            owner_state=queue_worker_state(existing["worker_pid"],existing["worker_creation"])
+            if owner_state=="unknown":
+                raise AttachOwnerUnverified("Existing monitor identity cannot be verified")
+            if owner_state=="live":
                 if a.explicit_notify and a.notify:
                     db.execute("UPDATE tasks SET enabled=1,filters=? WHERE id=?",
                                (a.events,existing["id"]))
                 return existing["id"],False
-            # Recover the existing identity instead of sending duplicate notifications.
-            db.execute("UPDATE tasks SET worker_pid=?,worker_creation=?,state='running',mode='attach' WHERE id=?",
-                       (os.getpid(),worker.creation,existing["id"]))
+            if owner_state!="gone":
+                raise AttachOwnerUnverified("No verified previous monitor identity")
+            # Recover only a demonstrably departed monitor, not an inaccessible one.
+            claimed=db.execute("""UPDATE tasks SET worker_pid=?,worker_creation=?,state='running',mode='attach'
+                WHERE id=? AND ended IS NULL AND worker_pid=? AND worker_creation=?""",
+                (os.getpid(),worker.creation,existing["id"],existing["worker_pid"],existing["worker_creation"]))
+            if claimed.rowcount!=1:
+                raise AttachOwnerUnverified("Monitor ownership changed before transfer")
             if a.explicit_notify and a.notify:
                 db.execute("UPDATE tasks SET enabled=1,filters=? WHERE id=?",
                            (a.events,existing["id"]))
@@ -1645,11 +1658,24 @@ def status(a):
                 q=db.execute("SELECT record_id,request_id,session_name FROM queued_requests WHERE task_id=?",(r["id"],)).fetchone()
                 if q is not None: d["queue"]=dict(q)
             if r["ended"] is None:
-                live=process_matches(r["worker_pid"],r["worker_creation"])
-                child_live=process_matches(r["pid"],r["creation"])
-                d["child_observed_running"]=child_live
-                d["observed_state"]=r["state"] if live else (
-                    "monitor_lost_child_running" if child_live else "monitor_lost_outcome_unknown")
+                owner=queue_worker_state(r["worker_pid"],r["worker_creation"])
+                child=observed_child_identity(r["pid"],r["creation"])
+                legacy_state=r["state"] if owner=="live" else (
+                    "monitor_lost_child_running" if child=="live" else "monitor_lost_outcome_unknown")
+                if getattr(a,"status_schema",2)==1:
+                    # Compatibility projection only: false means not positively observed.
+                    d["child_observed_running"]=child=="live"
+                    d["observed_state"]=legacy_state
+                else:
+                    d["worker_identity_state"]=owner
+                    d["child_identity_state"]=child
+                    d["child_observed_running"]=None if child=="unknown" else child=="live"
+                    if owner=="unknown":
+                        d["observed_state"]="monitor_identity_unknown"
+                    elif owner=="unowned" and r["mode"]=="acpx-queue":
+                        d["observed_state"]=r["state"]
+                    else:
+                        d["observed_state"]=legacy_state
             d["events"] = [dict(x) for x in db.execute("SELECT kind,observed,delivery FROM events WHERE task_id=?",(r["id"],))]
             # A terminal task can still be between delivery claim and the
             # external side effect. A claimed record is never retried blindly.
@@ -1764,7 +1790,10 @@ def main():
     t.set_defaults(fn=attach)
     i=sub.add_parser("identify"); i.add_argument("pid",type=int); i.set_defaults(fn=identity)
     s=sub.add_parser("status"); s.add_argument("--id"); s.add_argument("--limit",type=int,default=30)
-    s.add_argument("--active",action="store_true"); s.add_argument("--monitored",action="store_true"); s.set_defaults(fn=status)
+    s.add_argument("--active",action="store_true"); s.add_argument("--monitored",action="store_true")
+    s.add_argument("--status-schema",type=int,choices=(1,2),default=2,
+                   help="Observation schema: 2 exposes identity uncertainty; 1 retains the legacy lossy projection")
+    s.set_defaults(fn=status)
     for name,enabled in [("enable",True),("disable",False)]:
         x=sub.add_parser(name); x.add_argument("id"); x.set_defaults(fn=toggle,enabled=enabled)
     a=p.parse_args()
@@ -1774,6 +1803,7 @@ def main():
         # Avoid echoing arbitrary user arguments or payloads.
         data={"error":type(e).__name__}
         if isinstance(e,InvocationError): data.update(stage="validate_arguments",reason=e.code)
+        if isinstance(e,AttachOwnerUnverified): data.update(stage="attach_registration",reason="owner_identity_unknown")
         emit(data,sys.stderr)
         return 1
 

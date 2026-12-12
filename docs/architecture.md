@@ -58,3 +58,28 @@ envelopes without reliable message boundaries, or prove that partial output
 constitutes success. Nonstructured monitoring and detached ACPX journal
 monitoring cannot recover information omitted by the upstream protocol.
 Even structured completion is not validation of a deliverable.
+
+## Process identity and attachment recovery
+
+Attachment transfers an existing monitor's ownership only after the stored
+PID and creation token are proven to identify a departed process (including
+PID reuse). Access denial, incomplete identity, or a failed process query
+does not establish departure. An ambiguous attach returns a nonzero result
+with stage `attach_registration` and reason `owner_identity_unknown`, without
+changing the existing task, notification filters, or owner. The claim runs under
+an immediate SQLite transaction and additionally checks the prior owner and
+nonterminal task in the update. Identity-only observations use the creation
+token and handle wait state without requiring an executable-image query;
+a departed process may still have a valid handle but no queryable image.
+Initial explicit attachment continues to require the expected executable.
+
+Active task status exposes `worker_identity_state` (live, gone, unknown,
+unowned) and `child_identity_state` (live, gone, unknown, not_registered).
+`child_observed_running` is null when observation is inconclusive, and
+`observed_state` reports `monitor_identity_unknown` rather than claiming the
+monitor is lost. An acknowledged detached request without a watcher retains
+its recorded queue state; the unowned worker is explicit. These are point-in-time
+observations, not evidence of successful execution or deliverable acceptance.
+The default status schema is 2. Consumers requiring the previous boolean and
+state vocabulary can explicitly request `status --status-schema 1`; this legacy
+projection collapses unknown observations and must not drive ownership decisions.

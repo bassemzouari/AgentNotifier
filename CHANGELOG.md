@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add opt-in root-process peak working-set and process-commit measurements to headless receipts.
+
+- Refuse attachment ownership transfer when the existing monitor identity is unverified. Status schema 2 exposes uncertainty and unowned queued requests; use `status --status-schema 1` for the legacy projection.
+
 - Recognize ACPX 0.24.0 alongside 0.23.0 for detached queue monitoring; keep unknown versions rejected.
 
 - Distinguish structured agent failure and unverified outcomes from a successful child exit; preserve the child status and return nonzero for confirmed or ambiguous terminal failures. Recognize correlated ACP RPC errors, Codex ACP failure metadata and legacy untagged service-error envelopes without treating tagged model JSON as an error.

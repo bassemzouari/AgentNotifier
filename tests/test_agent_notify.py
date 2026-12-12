@@ -63,6 +63,123 @@ class UnitTests(unittest.TestCase):
         self.tmp.cleanup()
     def task(self,notify=True,events=m.DEFAULT_EVENTS):
         return m.new_task(argparse.Namespace(agent="fixture",cwd=self.tmp.name,notify=notify,events=events),"native")
+    def attach_fixture(self):
+        tid=self.task(False)
+        m.mark_running(tid,12345,"child-token")
+        with m.connection() as db:
+            db.execute("UPDATE tasks SET worker_pid=?,worker_creation=? WHERE id=?",
+                       (54321,"owner-token",tid))
+        a=argparse.Namespace(pid=12345,agent="fixture",cwd=self.tmp.name,
+                             notify=True,explicit_notify=True,events=m.DEFAULT_EVENTS)
+        return tid,a,argparse.Namespace(creation="child-token")
+
+    def task_row(self,tid):
+        with m.connection() as db:
+            return dict(db.execute("SELECT * FROM tasks WHERE id=?",(tid,)).fetchone())
+
+    def test_attach_unknown_owner_refuses_without_mutation(self):
+        tid,a,h=self.attach_fixture()
+        before=self.task_row(tid)
+        real_handle=m.Handle
+        def inaccessible(pid,**kwargs):
+            if pid==54321:
+                raise OSError(5,"OpenProcess")
+            return real_handle(pid,**kwargs)
+        with patch.object(m,"Handle",side_effect=inaccessible):
+            with self.assertRaises(m.AttachOwnerUnverified):
+                m.register_attach(a,h)
+        self.assertEqual(self.task_row(tid),before)
+
+    def test_attach_proven_gone_owner_reuses_identity(self):
+        tid,a,h=self.attach_fixture()
+        with patch.object(m,"queue_worker_state",return_value="gone"):
+            self.assertEqual(m.register_attach(a,h),(tid,True))
+        row=self.task_row(tid)
+        self.assertEqual(row["worker_pid"],os.getpid())
+        self.assertEqual(row["mode"],"attach")
+        self.assertEqual(row["enabled"],1)
+
+    def test_attach_live_owner_does_not_transfer(self):
+        tid,a,h=self.attach_fixture()
+        with patch.object(m,"queue_worker_state",return_value="live"):
+            self.assertEqual(m.register_attach(a,h),(tid,False))
+        self.assertEqual(self.task_row(tid)["worker_pid"],54321)
+
+    def test_status_distinguishes_inaccessible_owner_and_child(self):
+        tid,_,_=self.attach_fixture()
+        out=[]
+        with patch.object(m,"queue_worker_state",side_effect=["unknown","unknown"]),patch.object(m,"emit",side_effect=out.append):
+            m.status(argparse.Namespace(id=tid,active=True,monitored=False,limit=1))
+        row=out[0][0]
+        self.assertEqual(row["worker_identity_state"],"unknown")
+        self.assertEqual(row["child_identity_state"],"unknown")
+        self.assertIsNone(row["child_observed_running"])
+        self.assertEqual(row["observed_state"],"monitor_identity_unknown")
+
+    def test_attach_unowned_monitor_is_not_claimed(self):
+        tid,a,h=self.attach_fixture()
+        before=self.task_row(tid)
+        with patch.object(m,"queue_worker_state",return_value="unowned"):
+            with self.assertRaises(m.AttachOwnerUnverified):
+                m.register_attach(a,h)
+        self.assertEqual(self.task_row(tid),before)
+
+    def test_status_known_and_unregistered_identities(self):
+        tid,_,_=self.attach_fixture()
+        for owner,child,expected,running in (
+            ("live","live","running",True),
+            ("gone","live","monitor_lost_child_running",True),
+            ("gone","gone","monitor_lost_outcome_unknown",False),
+            ("gone","unknown","monitor_lost_outcome_unknown",None),
+        ):
+            with self.subTest(owner=owner,child=child):
+                out=[]
+                with patch.object(m,"queue_worker_state",side_effect=[owner,child]),patch.object(m,"emit",side_effect=out.append):
+                    m.status(argparse.Namespace(id=tid,active=True,monitored=False,limit=1))
+                row=out[0][0]
+                self.assertEqual(row["worker_identity_state"],owner)
+                self.assertEqual(row["child_identity_state"],child)
+                self.assertIs(row["child_observed_running"],running)
+                self.assertEqual(row["observed_state"],expected)
+        starting=self.task(False)
+        out=[]
+        with patch.object(m,"emit",side_effect=out.append):
+            m.status(argparse.Namespace(id=starting,active=True,monitored=False,limit=1))
+        self.assertEqual(out[0][0]["child_identity_state"],"not_registered")
+        self.assertEqual(out[0][0]["observed_state"],"starting")
+
+    def test_status_unowned_queue_preserves_queued_state(self):
+        a=argparse.Namespace(agent="fixture",cwd=self.tmp.name,notify=False,events=m.DEFAULT_EVENTS)
+        tid=m.new_task(a,"acpx-queue",("fixture-record","fixture-session"))
+        m.queue_save_ack(tid,"fixture-record","fixture-request")
+        out=[]
+        with patch.object(m,"emit",side_effect=out.append):
+            m.status(argparse.Namespace(id=tid,active=True,monitored=False,limit=1))
+        row=out[0][0]
+        self.assertEqual(row["worker_identity_state"],"unowned")
+        self.assertEqual(row["child_identity_state"],"not_registered")
+        self.assertEqual(row["observed_state"],"queued")
+
+    def test_status_legacy_projection(self):
+        tid,_,_=self.attach_fixture()
+        out=[]
+        with patch.object(m,"queue_worker_state",side_effect=["unknown","unknown"]),patch.object(m,"emit",side_effect=out.append):
+            m.status(argparse.Namespace(id=tid,active=True,monitored=False,limit=1,status_schema=1))
+        row=out[0][0]
+        self.assertNotIn("worker_identity_state",row)
+        self.assertNotIn("child_identity_state",row)
+        self.assertIs(row["child_observed_running"],False)
+        self.assertEqual(row["observed_state"],"monitor_lost_outcome_unknown")
+
+    def test_attach_pid_reuse_requires_creation_token(self):
+        tid,a,h=self.attach_fixture()
+        with m.connection() as db:
+            db.execute("UPDATE tasks SET worker_pid=?,worker_creation=? WHERE id=?",
+                       (os.getpid(),"not-current-creation",tid))
+        self.assertEqual(m.register_attach(a,h),(tid,True))
+        with m.Handle(os.getpid()) as current:
+            self.assertEqual(self.task_row(tid)["worker_creation"],current.creation)
+
     def test_at_most_once(self):
         tid=self.task()
         with patch.object(m.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"history-confirmed","")) as toast:
@@ -418,6 +535,56 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(state["events"][0]["delivery"],"muted")
             finally:
                 if child.poll() is None: child.terminate(); child.wait()
+    def test_competing_attach_after_verified_owner_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            child=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],
+                                   cwd=d,stdin=subprocess.PIPE)
+            departed=subprocess.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],
+                                      cwd=d,stdin=subprocess.PIPE)
+            monitors=[]
+            try:
+                with m.Handle(child.pid) as h, m.Handle(departed.pid) as old:
+                    creation=h.creation
+                    image=Path(h.image).name
+                    old_creation=old.creation
+                tid=m.new_task(argparse.Namespace(agent="fixture",cwd=d,notify=False,events=m.DEFAULT_EVENTS),"native")
+                m.mark_running(tid,child.pid,creation)
+                with m.connection() as db:
+                    db.execute("UPDATE tasks SET worker_pid=?,worker_creation=? WHERE id=?",
+                               (departed.pid,old_creation,tid))
+                departed.stdin.close()
+                departed.wait(timeout=10)
+                self.assertEqual(m.queue_worker_state(departed.pid,old_creation),"gone")
+                args=("attach","--agent","fixture","--cwd",d,"--pid",str(child.pid),
+                      "--creation",creation,"--image",image,"--mute")
+                monitors=[process(*args),process(*args)]
+                deadline=time.monotonic()+15
+                while all(p.poll() is None for p in monitors) and time.monotonic()<deadline:
+                    time.sleep(.05)
+                self.assertEqual(sum(p.poll() is not None for p in monitors),1)
+                self.assertIn(status(tid)["worker_pid"],[p.pid for p in monitors])
+                child.stdin.close()
+                child.wait(timeout=10)
+                records=[]
+                for p in monitors:
+                    stdout,stderr=p.communicate(timeout=15)
+                    self.assertEqual(p.returncode,0)
+                    records.extend(json.loads(line) for line in (stdout+"\n"+stderr).splitlines() if line.startswith("{"))
+                self.assertEqual(sum(r.get("event")=="attached" for r in records),1)
+                self.assertEqual(sum(r.get("event")=="already_monitored" for r in records),1)
+                self.assertEqual({r["task_id"] for r in records},{tid})
+                row=status(tid)
+                self.assertEqual(row["state"],"process_succeeded")
+                self.assertEqual(len(row["events"]),1)
+            finally:
+                for p in [*monitors,child,departed]:
+                    if p.poll() is None:
+                        p.terminate()
+                    p.wait(timeout=10)
+                    for stream in (p.stdin,p.stdout,p.stderr):
+                        if stream is not None:
+                            stream.close()
+
     def test_recover_lost_monitor(self):
         with tempfile.TemporaryDirectory() as d:
             p=process("run","--agent","fixture","--cwd",d,"--headless","--",
