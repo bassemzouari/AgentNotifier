@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add opt-in headless native local execution trees with creation-time Windows Job Object ownership, exact-task forced cancellation requests, observed descendant cleanup and conservative interruption reporting. Redirected output only; no persistent ACPX or attached-process termination.
+
 - Preserve attached task identity and unsettled state when the monitor is interrupted or its wait fails. Deduplicate interruption events and report unknown child liveness explicitly.
 - Return wrapper exit code 130 for a structured cancellation with a zero child exit code; preserve the actual child exit code and existing nonzero exit precedence.
 - Read launched process identity from its retained Windows process handle, including rapid exit, without reopening the PID.

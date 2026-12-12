@@ -40,6 +40,22 @@ ownership, lifetime, notifications, or containment. Metrics are local receipt
 metadata, not persisted in the task database or sent to a service. Normal
 invocations and detached queue execution are unchanged.
 
+### Opt-in local execution ownership (development)
+
+For independent headless native commands, `run-owned` explicitly owns the
+new local process tree. Redirect both stdout and stderr. An unrelated process,
+attached task or persistent ACPX session is not a cancellation target.
+
+    python $n run-owned --agent fixture --cwd $project -- -c "import time; time.sleep(30)" > fixture.out 2> fixture.err
+    python $n cancel-owned TASK_ID
+    python $n cancel-owned TASK_ID --force
+
+The force command requests termination by the original owner. It does not
+prove completion; inspect the final receipt and status. This mode may kill
+lingering local descendants when the root or monitor exits. It is not
+graceful provider cancellation, an isolation sandbox or a remote-service
+shutdown guarantee. See [ownership limits](docs/architecture.md#opt-in-owned-local-execution-trees).
+
 ## Requirements
 
 - Windows 11 x64 (Windows Server 2022 and 2025 pass automated tests only)

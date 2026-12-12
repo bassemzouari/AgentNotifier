@@ -110,3 +110,45 @@ preserved in exit_code, but effective_exit_code and the wrapper exit status
 are 130. Existing nonzero child codes and ACPX response-timeout precedence
 remain unchanged. A failed observer is not a cancellation request; neither
 this path nor attachment recovery terminates a child or its descendants.
+
+## Opt-in owned local execution trees
+
+`run-owned` is an explicit headless native launch, not the existing `run`
+monitor. It is intended for independent one-shot commands with stdout and
+stderr redirected to pipes or files. Interactive console handles are rejected
+before registration. Stdin is NUL. The existing native adapter command builder
+is reused; caller responsibility for agent arguments and permissions is
+unchanged. This mode does not implement structured protocol observation or
+scoped native-hook evidence, and retains legacy wrapped hook suppression.
+
+The supervisor alone owns an unnamed non-inheritable Job Object with
+KILL_ON_JOB_CLOSE. JOB_LIST attaches the initial process atomically at
+creation; only the declared standard handles are inherited. There is no
+uncontained fallback. The root creation token comes from its original process
+handle. The caller deliberately opts into termination of lingering local job
+members even after normal root exit, and on supervisor loss. This is not a
+sandbox or a guarantee about external services, remote work or pre-existing
+processes. Persistent ACPX and externally attached processes are not eligible.
+
+`cancel-owned TASK_ID` previews eligibility without writing the registry.
+`cancel-owned TASK_ID --force` transactionally records cancel_requested only
+for an unsettled owned task with verified live worker and root identities.
+The requester never opens a termination handle or identifies a job by name.
+The live owner observes the request through the registry and acts only on its
+private job handle. A request receipt is not termination confirmation; repeated
+requests cannot submit work or terminate any different task. Natural root exit
+may race the request. The final receipt preserves the actual root exit code
+and reports whether force termination was issued. A forced local job with
+root exit 130 is classified as cancelled; this is not proof of provider or
+remote cancellation. Before reporting terminal success or failure, the owner
+queries job accounting until zero active processes is observed. On failure,
+closing the job is the fail-safe, not evidence that cleanup was verified. A
+crashed supervisor may leave an unsettled record even when Windows cleaned up
+the tree; no synthetic exit code or automatic replay is performed.
+
+This is a local force-cancellation capability, not graceful shutdown or
+cooperative provider cancellation. There is no new background service,
+scheduler or named shared job. Older runtime versions lack these commands;
+settle owned tasks before downgrading. Existing owned invocations remain pinned
+to their runtime version. The database uses the existing tasks schema; mode
+owned and state cancel_requested are new values for explicit consumers.

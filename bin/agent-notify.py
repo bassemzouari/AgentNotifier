@@ -185,7 +185,7 @@ def event(tid,kind,code=None,final=True,key=None,disable_after=False,guard=None)
              "agent_failed":"Agent reported a terminal failure",
              "agent_outcome_unknown":"Agent outcome unverified",
              "execution_timeout":"ACPX response timed out",
-             "cancelled":"ACPX reported cancellation",
+             "cancelled":"Owned local execution cancelled" if row["mode"]=="owned" else "ACPX reported cancellation",
              "infrastructure_failure":"Monitoring or launch failed",
              "monitor_interrupted":"Monitor interrupted; task outcome unknown",
              "turn_completed":"Agent turn ending/completed (not verified task success)",
@@ -1261,13 +1261,16 @@ K.CreateProcessW.restype = W.BOOL
 
 
 @contextmanager
-def contained_process(cmd, *, env, capture_stdout=False):
+def contained_process(cmd, *, env, capture_stdout=False, cwd=None, inherit_output=False,
+                      expose_job=False, launch_state=None):
     """Own a passive process subtree; optionally stream stdout through a pipe.
 
     JOB_LIST assigns containment at creation. The job handle is never
     inheritable. Only the explicitly listed standard handles may be inherited.
     No raw observer output is written to disk.
     """
+    if capture_stdout and inherit_output:
+        raise ValueError("Conflicting output routes")
     job=K.CreateJobObjectW(None,None)
     if not job:
         raise C.WinError(C.get_last_error())
@@ -1277,12 +1280,13 @@ def contained_process(cmd, *, env, capture_stdout=False):
     read_fd=write_fd=None
     null=None
     stream=None
+    output_fds=[]
     try:
         limits=JobExtendedLimits()
         limits.BasicLimitInformation.LimitFlags=0x2000
         if not K.SetInformationJobObject(job,9,C.byref(limits),C.sizeof(limits)):
             raise C.WinError(C.get_last_error())
-        count=2 if capture_stdout else 1
+        count=2 if capture_stdout or inherit_output else 1
         size=C.c_size_t()
         K.InitializeProcThreadAttributeList(None,count,0,C.byref(size))
         if not size.value:
@@ -1313,19 +1317,39 @@ def contained_process(cmd, *, env, capture_stdout=False):
             startup.StartupInfo.hStdError=null_handle
             stream=os.fdopen(read_fd,"rb")
             read_fd=None
+        elif inherit_output:
+            # Explicit handle list; only this invocation's streams and NUL.
+            null=open(os.devnull,"r+b",buffering=0)
+            os.set_inheritable(null.fileno(),True)
+            for fd in (1,2):
+                copy=os.dup(fd)
+                output_fds.append(copy)
+                os.set_inheritable(copy,True)
+            handles=(W.HANDLE*3)(msvcrt.get_osfhandle(null.fileno()),
+                                  *(msvcrt.get_osfhandle(fd) for fd in output_fds))
+            if not K.UpdateProcThreadAttribute(attrs,0,0x00020002,handles,C.sizeof(handles),None,None):
+                raise C.WinError(C.get_last_error())
+            startup.StartupInfo.dwFlags=0x100
+            startup.StartupInfo.hStdInput,startup.StartupInfo.hStdOutput,startup.StartupInfo.hStdError=handles
         command=C.create_unicode_buffer(subprocess.list2cmdline(cmd))
         environment=C.create_unicode_buffer(chr(0).join(
             k+"="+v for k,v in sorted(env.items(),key=lambda kv:kv[0].upper()))+chr(0))
         flags=subprocess.CREATE_NO_WINDOW|0x00080000|0x00000400
-        if not K.CreateProcessW(cmd[0],command,None,None,capture_stdout,flags,environment,
-                                None,C.byref(startup),C.byref(pi)):
-            raise C.WinError(C.get_last_error())
+        if launch_state is not None:launch_state["state"]="attempted"
+        if not K.CreateProcessW(cmd[0],command,None,None,capture_stdout or inherit_output,flags,environment,
+                                cwd,C.byref(startup),C.byref(pi)):
+            error=C.get_last_error()
+            if launch_state is not None:launch_state["state"]="failed"
+            raise C.WinError(error)
+        if launch_state is not None:launch_state["state"]="created"
         # Drop the parent's writer immediately so child exit produces EOF.
         if write_fd is not None:
             os.close(write_fd);write_fd=None
         if null is not None:
             null.close();null=None
-        yield pi,stream
+        while output_fds:
+            os.close(output_fds.pop())
+        yield (pi,stream,job) if expose_job else (pi,stream)
     finally:
         if initialized:
             K.DeleteProcThreadAttributeList(attrs)
@@ -1341,6 +1365,189 @@ def contained_process(cmd, *, env, capture_stdout=False):
         if read_fd is not None:os.close(read_fd)
         if null is not None:null.close()
         if stream is not None:stream.close()
+        for fd in output_fds:os.close(fd)
+
+
+class JobAccounting(C.Structure):
+    _fields_=[("TotalUserTime",C.c_int64),("TotalKernelTime",C.c_int64),
+              ("ThisPeriodTotalUserTime",C.c_int64),("ThisPeriodTotalKernelTime",C.c_int64),
+              ("TotalPageFaultCount",W.DWORD),("TotalProcesses",W.DWORD),
+              ("ActiveProcesses",W.DWORD),("TotalTerminatedProcesses",W.DWORD)]
+
+
+K.QueryInformationJobObject.argtypes=[W.HANDLE,C.c_int,C.c_void_p,W.DWORD,C.c_void_p]
+K.QueryInformationJobObject.restype=W.BOOL
+K.TerminateJobObject.argtypes=[W.HANDLE,W.UINT]
+K.TerminateJobObject.restype=W.BOOL
+K.GetConsoleMode.argtypes=[W.HANDLE,C.POINTER(W.DWORD)]
+K.GetConsoleMode.restype=W.BOOL
+
+
+def require_owned_output():
+    # CREATE_NO_WINDOW and console handles are not interchangeable. Qualify
+    # redirected pipes/files (including NUL) rather than silently drop output.
+    for fd in (1,2):
+        handle=msvcrt.get_osfhandle(fd)
+        if handle in (-1,-2) or not handle:
+            raise InvocationError("owned_output_requires_redirection")
+        mode=W.DWORD()
+        if K.GetConsoleMode(handle,C.byref(mode)):
+            raise InvocationError("owned_output_requires_redirection")
+
+
+def job_active_count(job):
+    info=JobAccounting()
+    if not K.QueryInformationJobObject(job,1,C.byref(info),C.sizeof(info),None):
+        raise C.WinError(C.get_last_error())
+    return info.ActiveProcesses
+
+
+def stop_owned_job(job):
+    """Only the live creator's private handle can reach this function."""
+    if job_active_count(job):
+        if not K.TerminateJobObject(job,130):
+            raise C.WinError(C.get_last_error())
+        deadline=time.monotonic()+5
+        while job_active_count(job):
+            if time.monotonic()>=deadline:
+                raise OSError("Owned job cleanup not verified")
+            time.sleep(.025)
+        return True
+    return False
+
+
+def owned_cancel_decision(row):
+    if row is None:return "unknown_task"
+    if row["mode"]!="owned":return "not_owned"
+    if row["ended"] is not None:return "settled"
+    if row["state"] not in ("running","cancel_requested"):return "not_running"
+    if queue_worker_state(row["worker_pid"],row["worker_creation"])!="live":
+        return "owner_not_verified"
+    if queue_worker_state(row["pid"],row["creation"])!="live":
+        return "child_not_verified"
+    return "already_requested" if row["state"]=="cancel_requested" else "eligible"
+
+
+def cancel_owned(a):
+    if not re.fullmatch(r"[a-f0-9]{32}",a.id):
+        raise ValueError("Explicit task ID required")
+    if not DB.exists():
+        emit({"task_id":a.id,"decision":"unknown_task","mode":"request" if a.force else "preview"})
+        return 2
+    if not a.force:
+        with read_connection() as db:
+            row=db.execute("SELECT * FROM tasks WHERE id=?",(a.id,)).fetchone()
+            decision=owned_cancel_decision(row)
+    else:
+        with connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT * FROM tasks WHERE id=?",(a.id,)).fetchone()
+            decision=owned_cancel_decision(row)
+            if decision=="eligible":
+                changed=db.execute("""UPDATE tasks SET state='cancel_requested'
+                    WHERE id=? AND mode='owned' AND ended IS NULL AND state='running'
+                    AND worker_pid=? AND worker_creation=? AND pid=? AND creation=?""",
+                    (a.id,row["worker_pid"],row["worker_creation"],row["pid"],row["creation"])).rowcount
+                decision="requested" if changed==1 else "ownership_changed"
+    emit({"task_id":a.id,"decision":decision,"mode":"request" if a.force else "preview",
+          "termination_confirmed":False})
+    return 0 if decision in ("eligible","requested","already_requested") else 2
+
+
+def run_owned(a):
+    """Opt-in native local tree, distinct from attached/persistent observers."""
+    if a.agent not in ("fixture","claude","codex","copilot","opencode"):
+        raise ValueError("Unsupported owned native adapter")
+    a.mode="native"
+    a.structured=a.turn_hooks=a.next_turn=False
+    a.notify=(a.agent!="fixture") if a.notify is None else a.notify
+    if routine_diagnostic(a) or os.environ.get("AGENT_NOTIFY_MUTE")=="1":
+        a.notify=False
+    if not a.args or a.args==["--"]:
+        raise ValueError("Explicit one-shot arguments required")
+    cwd=str(Path(a.cwd).resolve())
+    if not Path(cwd).is_dir():raise ValueError("Working directory must exist")
+    require_owned_output()
+    tid=new_task(a,"owned")
+    emit({"task_id":tid,"event":"registered","ownership":"local_job"},sys.stderr)
+    stage="resolve_command"
+    code=None
+    launch_state={"state":"not_attempted"}
+    cleanup=False
+    cancelled=False
+    try:
+        cmd=command(a,tid)
+        stage="owned_spawn"
+        # Deliberately retain legacy wrapped behavior for native hooks.
+        env=observer_environment(notify=a.notify)
+        with contained_process(cmd,env=env,cwd=cwd,inherit_output=True,
+                               expose_job=True,launch_state=launch_state) as (pi,_,job):
+            stage="owned_register"
+            creation=process_creation(pi.hProcess)
+            mark_running(tid,pi.dwProcessId,creation)
+            stage="owned_wait"
+            with read_connection() as db:
+                while True:
+                    wait=K.WaitForSingleObject(pi.hProcess,250)
+                    if wait==0:break
+                    if wait!=258:raise C.WinError(C.get_last_error())
+                    row=db.execute("SELECT mode,state,ended,pid,creation FROM tasks WHERE id=?",(tid,)).fetchone()
+                    if (row is None or row["mode"]!="owned" or row["ended"] is not None
+                            or row["pid"]!=pi.dwProcessId or row["creation"]!=creation):
+                        raise ValueError("Owned execution registry changed")
+                    if row["state"]=="cancel_requested":
+                        # Natural root completion wins if already observable.
+                        wait=K.WaitForSingleObject(pi.hProcess,0)
+                        if wait==0:break
+                        if wait!=258:raise C.WinError(C.get_last_error())
+                        stage="owned_cancel"
+                        cancelled=stop_owned_job(job)
+                        break
+            result=W.DWORD()
+            if K.WaitForSingleObject(pi.hProcess,5000)!=0 or not K.GetExitCodeProcess(pi.hProcess,C.byref(result)):
+                raise OSError("Owned root exit not verified")
+            code=result.value
+            stage="owned_cleanup"
+            # Descendants may outlive root exit. This scope explicitly owns
+            # them and must not report success before observed cleanup.
+            stop_owned_job(job)
+            cleanup=True
+        # A force request can race natural root exit. Preserve an observed
+        # non-cancellation root exit, even if lingering descendants were stopped.
+        state="cancelled" if cancelled and code==130 else classify("native",code)
+        effective=code
+    except (KeyboardInterrupt,OSError,ValueError,sqlite3.Error) as exc:
+        # Closing the private kill-on-close job is a fail-safe, not evidence
+        # of the remote outcome or that all local processes were observed gone.
+        may_have_launched=launch_state["state"] in ("attempted","created")
+        state="monitor_interrupted" if may_have_launched else "infrastructure_failure"
+        data=run_diagnostic(tid,stage,exc)
+        try:
+            event(tid,state,code,final=not may_have_launched or cleanup,
+                  key="monitor_interrupted:owned" if may_have_launched and not cleanup else None)
+        except (OSError,ValueError,sqlite3.Error):
+            data["interruption_event_unverified"]=True
+        effective=130 if isinstance(exc,KeyboardInterrupt) else 1
+        emit({"task_id":tid,"state":state,"exit_code":code,"effective_exit_code":effective,
+              "ownership":"local_job","tree_cleanup_verified":cleanup,
+              "launch_observation":launch_state["state"],
+              "retry_automatically":False,**data},sys.stderr)
+        return effective
+    # A delivery/receipt failure is not a failed process wait. Keep the known
+    # result, but never claim that a failed event write committed.
+    try:
+        if not event(tid,state,code):
+            raise ValueError("Owned terminal event was not claimed")
+    except (OSError,ValueError,sqlite3.Error) as exc:
+        data=run_diagnostic(tid,"owned_finalize",exc)
+        emit({"task_id":tid,"state":state,"exit_code":code,"effective_exit_code":effective or 1,
+              "ownership":"local_job","tree_cleanup_verified":True,
+              "force_termination_issued":cancelled,"terminal_event_unverified":True,**data},sys.stderr)
+        return effective or 1
+    emit({"task_id":tid,"state":state,"exit_code":code,"effective_exit_code":effective,
+          "ownership":"local_job","tree_cleanup_verified":True,
+          "force_termination_issued":cancelled},sys.stderr)
+    return effective
 
 
 def run_contained_watcher(cmd, *, env, timeout):
@@ -1595,6 +1802,8 @@ def register_attach(a,h):
         existing=db.execute("SELECT * FROM tasks WHERE pid=? AND creation=? AND ended IS NULL",
                             (a.pid,h.creation)).fetchone()
         if existing:
+            if existing["mode"]=="owned":
+                raise AttachOwnerUnverified("An owned job cannot transfer its private job handle")
             owner_state=queue_worker_state(existing["worker_pid"],existing["worker_creation"])
             if owner_state=="unknown":
                 raise AttachOwnerUnverified("Existing monitor identity cannot be verified")
@@ -1806,6 +2015,13 @@ def main():
     pref.add_argument("scope",choices=["global","agent","session"])
     pref.add_argument("key",nargs="?"); pref.set_defaults(fn=native.preference)
     r.add_argument("args",nargs=argparse.REMAINDER); r.set_defaults(fn=run)
+    owned=sub.add_parser("run-owned",help="Opt-in headless native local job; descendants cleaned on exit")
+    common(owned)
+    owned.add_argument("args",nargs=argparse.REMAINDER); owned.set_defaults(fn=run_owned)
+    cancel=sub.add_parser("cancel-owned",help="Preview cancellation of an explicitly owned job")
+    cancel.add_argument("id")
+    cancel.add_argument("--force",action="store_true",help="Request forced local tree termination by its live owner")
+    cancel.set_defaults(fn=cancel_owned)
     t=sub.add_parser("attach"); common(t)
     t.add_argument("--pid",type=int,required=True)
     t.add_argument("--creation",required=True); t.add_argument("--image",required=True)
