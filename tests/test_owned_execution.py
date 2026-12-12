@@ -88,7 +88,8 @@ class OwnedTests(unittest.TestCase):
         root=stack.enter_context(m.Handle(data["root"]))
         descendant=stack.enter_context(m.Handle(data["descendant"]))
         self.assertTrue(root.running() and descendant.running())
-        self.assertEqual(Path(data["cwd"]),self.root)
+        # Windows may expose the same directory through an 8.3 alias.
+        self.assertTrue(Path(data["cwd"]).samefile(self.root))
         self.assertTrue(data["stdin_eof"])
         # Registration can race the fixture-ready file. Observe task identity.
         deadline=time.monotonic()+5
