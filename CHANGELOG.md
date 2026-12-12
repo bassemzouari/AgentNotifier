@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recognize ACPX 0.24.0 alongside 0.23.0 for detached queue monitoring; keep unknown versions rejected.
+
 - Distinguish structured agent failure and unverified outcomes from a successful child exit; preserve the child status and return nonzero for confirmed or ambiguous terminal failures. Recognize correlated ACP RPC errors, Codex ACP failure metadata and legacy untagged service-error envelopes without treating tagged model JSON as an error.
 
 ## 0.8.0 (2026-12-09)

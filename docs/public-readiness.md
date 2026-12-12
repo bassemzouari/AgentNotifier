@@ -77,8 +77,9 @@ private paths and secrets are absent.
 | Node.js, ACPX and individual agent CLIs | Optional integrations | User-managed, not bundled |
 
 Optional provider authentication and permissions remain the user's responsibility.
-ACPX detached monitoring is specifically tested with protocol version 0.23.0;
-other versions are not asserted compatible. The build and CI environment and
+ACPX detached monitoring recognizes exactly 0.23.0 and 0.24.0, with isolated
+synthetic queue and recovery acceptance for both. Other versions remain rejected;
+live cross-version session migration is not qualified. The build and CI environment and
 optional installed programs have their own terms and update requirements.
 No external provider binaries or credentials are redistributed by the ZIP.
 

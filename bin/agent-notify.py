@@ -809,17 +809,17 @@ def run(a):
             p.stdout.close()
 
 
-# ACPX 0.23.0 emits a record-bound request acknowledgement and a passive journal.
-# Pin its observed protocol, rather than guessing across future versions.
+# ACPX 0.23.0 and 0.24.0 emit record-bound acknowledgements and passive journals.
+# Pin observed protocols, rather than guessing across future versions.
 QUEUE_EVENTS = "turn_completed,turn_failed,turn_stopped,cancelled,monitor_interrupted"
-QUEUE_PROTOCOL = "0.23.0"
+QUEUE_PROTOCOLS = ("0.23.0", "0.24.0")
 def queue_identity(value):
     return isinstance(value,str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}",value) is not None
 
 def acpx_queue_command(agent,cwd):
     entry=Path(exe("acpx.cmd")).parent/"node_modules/acpx/dist/cli.js"
     package=json.loads((entry.parent.parent/"package.json").read_text(encoding="utf-8"))
-    if package.get("version")!=QUEUE_PROTOCOL or not entry.is_file():
+    if package.get("version") not in QUEUE_PROTOCOLS or not entry.is_file():
         raise ValueError("Unsupported ACPX queue/watch protocol version")
     return [exe("node.exe"),str(entry),"--cwd",str(Path(cwd).resolve()),
             "--format","json","--json-strict","--suppress-reads"]
