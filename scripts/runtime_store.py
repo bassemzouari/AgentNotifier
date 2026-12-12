@@ -199,4 +199,6 @@ def file_lock(path: Path):
 def locked(root: Path):
     root = verify_root(root)
     with file_lock(root / "install.lock"):
-        yield root
+        # A bootstrap migration can change the helper/marker between the
+        # first check and acquisition. Never mutate a partially migrated root.
+        yield verify_root(root)

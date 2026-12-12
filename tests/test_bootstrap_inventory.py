@@ -1,5 +1,5 @@
 """Disposable mixed-inventory and interrupted-bootstrap tests."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -102,6 +102,30 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(hook.returncode,0)
         self.assertEqual(json.loads(hook.stdout),{})
         self.assertEqual(store.pointer(self.root)["generation"],1)
+    def test_interrupted_bootstrap_rejects_extended_staging(self):
+        self.interrupt()
+        with self.assertRaises(store.StoreError):
+            manager.stage(self.root,"0.8.2-dev.4",self.source,release_format=2)
+        self.assertFalse((self.root/"releases/0.8.2-dev.4").exists())
+        self.assertFalse(list((self.root/"releases").glob(".stage-*")))
+        migration.recover(self.root,self.journal,1,"old",True)
+
+    def test_stage_revalidates_bootstrap_under_installer_lock(self):
+        original=store.file_lock
+        @contextmanager
+        def interleaved(path):
+            # Simulate another installer completing only the first bootstrap
+            # replacement between the optimistic preflight and lock acquire.
+            self.helper.write_bytes((REPO/"scripts/runtime_store.py").read_bytes())
+            with original(path):
+                yield
+        with patch.object(store,"file_lock",side_effect=interleaved):
+            with self.assertRaises(store.StoreError):
+                manager.stage(self.root,"0.8.2-dev.4",self.source,release_format=2)
+        self.assertFalse((self.root/"releases/0.8.2-dev.4").exists())
+        self.assertFalse(list((self.root/"releases").glob(".stage-*")))
+        self.assertEqual(self.marker.read_bytes(),self.oldmarker)
+
     def test_interrupted_migration_can_resume(self):
         self.interrupt()
         r=migration.recover(self.root,self.journal,1,"new",True)
