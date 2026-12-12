@@ -152,3 +152,62 @@ scheduler or named shared job. Older runtime versions lack these commands;
 settle owned tasks before downgrading. Existing owned invocations remain pinned
 to their runtime version. The database uses the existing tasks schema; mode
 owned and state cancel_requested are new values for explicit consumers.
+
+
+## Restricted cooperative ACPX turns (development)
+
+The opt-in run-cooperative path is deliberately narrower than run, queue or
+run-owned. It accepts a UTF-8 prompt file (at most 256 KiB), an explicit ACPX
+response timeout, and the installed Copilot adapter through the qualified public
+ACPX 0.23.0/0.24.0 runtime API. A source-only local fixture is also supported.
+It uses a fresh temporary workspace and runtime store; --cwd is a project
+label for the registry, not access to that directory. It supplies no filesystem
+or terminal callbacks or MCP servers, disables adapter custom instructions
+and constrains available tools. It emits control receipts only, not the agent
+answer. This is not a general-purpose coding-agent execution interface or an
+OS sandbox. Provider-side history and ACPX temporary state can contain prompt
+data; the task registry does not store prompts or raw responses. Normal exit
+removes the disposable runtime directory; a killed supervisor can leave
+temporary state requiring separate review.
+
+The original supervisor alone creates the private Job Object and control
+pipes. The initial process is atomically contained, only explicit standard
+handles are inherited, and the bridge never receives a named session to
+cancel. Cancellation admission requires exact task and request IDs, a live
+original worker and child identity, and a nonterminal registry phase.
+cancel-turn previews without writes, including on legacy databases.
+--graceful records a request; only the original supervisor claims and sends
+it once. --force is a separate explicit request allowed after a graceful
+claim. There is no automatic escalation timer. A claim is not delivery
+proof; the bridge receipt is not provider completion proof. The actual
+force API observation is recorded separately from its claim. A lost
+supervisor is never replaced or replayed.
+
+The additive cooperative_turns table records local admission/dispatch,
+graceful and force request/claim timestamps, graceful acknowledgement, the
+observed correlated wire outcome, verified control outcome, local root exit
+and cleanup evidence. Terminal observation prevents new cancellation
+requests but does not by itself settle the task. The supervisor drains the
+bounded private control channel, validates the exact frame inventory and
+request ID, and independently verifies local cleanup. Only then is a
+provider outcome finalized. A cancellation before dispatch records
+not_dispatched; forced local termination without terminal evidence records
+unknown provider outcome. A zero exit or exit 130 alone is not provider
+evidence. The terminal task event remains a separate transactional claim.
+An interruption between these operations leaves recoverable metadata, not
+a synthetic successful or failed provider result. The control channel and
+registry are trusted local same-user boundaries, not cryptographic
+authentication against a malicious local user.
+
+The interruption-plan command reads a bounded snapshot of unresolved
+tasks and native active-record counts, with exact worker/child identity
+classification and any available cooperative evidence. It does not settle
+records, send cancellation, reissue prompts or claim native activity from
+a stale active flag. The historical database is preserved. No production
+scheduler invokes this command automatically.
+
+Older runtimes can retain the additive table and original task/event rows
+but do not understand the cooperative control interface. Settle cooperative
+executions before downgrading. Keep the compatible bootstrap for mixed
+release inventories. Actual deployment requires a verified package and
+quiescent bootstrap migration; no maintenance preconditions may be bypassed.

@@ -94,6 +94,7 @@ The extended runtime format now provides an explicit four-file inventory and
 journaled bootstrap migration. See [runtime management](../../docs/versioned-runtime.md).
 The single shared bridge module lives in bin/agent_notify_acpx.mjs; the source
 checkout's fixture adapter is not part of the portable package. The experiment
-host and tests are not distributed. Production registry integration, exact
-package acceptance, crash/force-race qualification and release gates remain
-separate requirements.
+host and tests are not distributed. The restricted development supervisor now integrates the additive durable registry
+through private control pipes. See the architecture and versioned-runtime
+pages. General tool-using agents, production maintenance and release gates
+remain separate requirements.

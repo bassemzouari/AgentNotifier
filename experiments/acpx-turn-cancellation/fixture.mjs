@@ -36,8 +36,8 @@ input.on("line", (line) => {
       const session = sessions.get(params.sessionId);
       if (!session || session.pending) throw new Error("unexpected prompt");
       const text = params.prompt?.filter((p) => p.type === "text").map((p) => p.text).join("");
-      const duration = text === "ignore_cancel" ? 9000 : text === "slow" ? 1400 : 80;
-      session.pending = { id, ignoreCancel: text === "ignore_cancel", timer: setTimeout(() => finish(params.sessionId, "end_turn"), duration) };
+      const duration = text === "cooperative_ignore" ? 15000 : text === "cooperative_slow" ? 8000 : text === "ignore_cancel" ? 9000 : text === "slow" ? 1400 : 80;
+      session.pending = { id, ignoreCancel: ["ignore_cancel", "cooperative_ignore"].includes(text), timer: setTimeout(() => finish(params.sessionId, "end_turn"), duration) };
       send({ jsonrpc: "2.0", method: "session/update", params: {
         sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "FIXTURE_STARTED" } } } });

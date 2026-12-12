@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add restricted one-shot cooperative ACPX supervisor and durable exact-request cancellation registry; separate provider evidence, force authorization, local termination and verified cleanup. Add read-only interruption assessment. Development only, pending production maintenance qualification.
+
 - Add strict extended runtime inventory and format-3 distribution support for the experimental ACPX bridge. Explicit journaled bootstrap migration preserves legacy release rollback and refuses unexpected bytes or unsettled work.
 
 - Add opt-in headless native local execution trees with creation-time Windows Job Object ownership, exact-task forced cancellation requests, observed descendant cleanup and conservative interruption reporting. Redirected output only; no persistent ACPX or attached-process termination.

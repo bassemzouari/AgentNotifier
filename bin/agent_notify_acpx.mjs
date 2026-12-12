@@ -6,7 +6,8 @@ import { resolve, join, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const [packageRootArg, workRootArg, adapter] = process.argv.slice(2);
+const [packageRootArg, workRootArg, adapter, timeoutArg = "45000"] = process.argv.slice(2);
+const timeoutMs = Number(timeoutArg);
 const emit = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
 const validId = (id) => typeof id === "string" && /^[a-f0-9]{32}$/.test(id);
 let requestId = null, turn = null, runtime = null, settled = false;
@@ -92,7 +93,8 @@ input.on("close", () => {
 let result = null, shutdown = "not_started", outcome = "unknown";
 let promptObserved = false;
 try {
-  if (!packageRootArg || !workRootArg || !["fixture", "copilot"].includes(adapter))
+  if (!packageRootArg || !workRootArg || !["fixture", "copilot"].includes(adapter) ||
+      !Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 86400000)
     throw new Error("invalid invocation");
   const packageRoot = resolve(packageRootArg), root = resolve(workRootArg);
   const metadata = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
@@ -122,7 +124,7 @@ try {
       cwd, agentRegistry: api.createAgentRegistry({ overrides: { [adapter]: argv } }),
       sessionStore: api.createRuntimeStore({ stateDir }),
       permissionMode: "deny-all", nonInteractivePermissions: "deny",
-      mcpServers: [], fs: false, terminal: false, timeoutMs: 45000,
+      mcpServers: [], fs: false, terminal: false, timeoutMs,
       onAcpMessage: observeWire
     });
     const handle = await runtime.ensureSession({

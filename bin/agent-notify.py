@@ -74,6 +74,14 @@ def connection():
       CREATE TABLE IF NOT EXISTS hook_state(
         task_id TEXT PRIMARY KEY, turn_no INTEGER NOT NULL, next_only INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS cooperative_turns(
+        task_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
+        phase TEXT NOT NULL, graceful_requested TEXT, graceful_claimed TEXT,
+        graceful_ack TEXT, force_requested TEXT, force_claimed TEXT,
+        observed_outcome TEXT, provider_outcome TEXT, wire_reason TEXT,
+        local_exit INTEGER, cleanup_verified INTEGER NOT NULL DEFAULT 0,
+        force_issued INTEGER, control_verified INTEGER NOT NULL DEFAULT 0
+      );
       CREATE TABLE IF NOT EXISTS queued_requests(
         task_id TEXT PRIMARY KEY, record_id TEXT NOT NULL, request_id TEXT,
         session_name TEXT NOT NULL, UNIQUE(record_id,request_id)
@@ -137,12 +145,17 @@ class Handle:
             raise OSError(C.get_last_error(), "GetExitCodeProcess")
         return code.value
 
-def new_task(a, mode, queue_scope=None, scoped=False):
+def new_task(a, mode, queue_scope=None, scoped=False, request_id=None):
     tid = uuid.uuid4().hex
     with Handle(os.getpid()) as worker, connection() as db:
         db.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                    (tid,a.agent,mode,str(Path(a.cwd).resolve()),utc(),None,"starting",
                     int(a.notify),a.events,None,None,os.getpid(),worker.creation,None))
+        if request_id is not None:
+            if mode!="acpx-owned" or not exact_id(request_id):
+                raise ValueError("Invalid cooperative request identity")
+            db.execute("INSERT INTO cooperative_turns(task_id,request_id,phase) VALUES(?,?,'registered')",
+                       (tid,request_id))
         if scoped:
             if mode not in ("native","acpx"):
                 raise ValueError("Scoped ownership requires a one-shot launch")
@@ -185,7 +198,9 @@ def event(tid,kind,code=None,final=True,key=None,disable_after=False,guard=None)
              "agent_failed":"Agent reported a terminal failure",
              "agent_outcome_unknown":"Agent outcome unverified",
              "execution_timeout":"ACPX response timed out",
-             "cancelled":"Owned local execution cancelled" if row["mode"]=="owned" else "ACPX reported cancellation",
+             "cancelled":("Owned local execution cancelled" if row["mode"]=="owned" else
+                          "Owned ACPX execution stopped (inspect provider outcome)" if row["mode"]=="acpx-owned"
+                          else "ACPX reported cancellation"),
              "infrastructure_failure":"Monitoring or launch failed",
              "monitor_interrupted":"Monitor interrupted; task outcome unknown",
              "turn_completed":"Agent turn ending/completed (not verified task success)",
@@ -1262,14 +1277,14 @@ K.CreateProcessW.restype = W.BOOL
 
 @contextmanager
 def contained_process(cmd, *, env, capture_stdout=False, cwd=None, inherit_output=False,
-                      expose_job=False, launch_state=None):
+                      expose_job=False, launch_state=None, control_input=False):
     """Own a passive process subtree; optionally stream stdout through a pipe.
 
     JOB_LIST assigns containment at creation. The job handle is never
     inheritable. Only the explicitly listed standard handles may be inherited.
     No raw observer output is written to disk.
     """
-    if capture_stdout and inherit_output:
+    if capture_stdout and inherit_output or control_input and not (capture_stdout and expose_job):
         raise ValueError("Conflicting output routes")
     job=K.CreateJobObjectW(None,None)
     if not job:
@@ -1280,6 +1295,8 @@ def contained_process(cmd, *, env, capture_stdout=False, cwd=None, inherit_outpu
     read_fd=write_fd=None
     null=None
     stream=None
+    control_read=control_write=None
+    control=None
     output_fds=[]
     try:
         limits=JobExtendedLimits()
@@ -1308,11 +1325,19 @@ def contained_process(cmd, *, env, capture_stdout=False, cwd=None, inherit_outpu
             os.set_inheritable(null.fileno(),True)
             write_handle=msvcrt.get_osfhandle(write_fd)
             null_handle=msvcrt.get_osfhandle(null.fileno())
-            handles=(W.HANDLE*2)(write_handle,null_handle)
+            input_handle=null_handle
+            if control_input:
+                control_read,control_write=os.pipe()
+                os.set_inheritable(control_read,True)
+                input_handle=msvcrt.get_osfhandle(control_read)
+                control=os.fdopen(control_write,"wb",buffering=0)
+                control_write=None
+            handles=(W.HANDLE*(3 if control_input else 2))(
+                *((write_handle,null_handle,input_handle) if control_input else (write_handle,null_handle)))
             if not K.UpdateProcThreadAttribute(attrs,0,0x00020002,handles,C.sizeof(handles),None,None):
                 raise C.WinError(C.get_last_error())
             startup.StartupInfo.dwFlags=0x100  # STARTF_USESTDHANDLES
-            startup.StartupInfo.hStdInput=null_handle
+            startup.StartupInfo.hStdInput=input_handle
             startup.StartupInfo.hStdOutput=write_handle
             startup.StartupInfo.hStdError=null_handle
             stream=os.fdopen(read_fd,"rb")
@@ -1349,7 +1374,9 @@ def contained_process(cmd, *, env, capture_stdout=False, cwd=None, inherit_outpu
             null.close();null=None
         while output_fds:
             os.close(output_fds.pop())
-        yield (pi,stream,job) if expose_job else (pi,stream)
+        if control_read is not None:
+            os.close(control_read);control_read=None
+        yield (pi,stream,job,control) if control_input else ((pi,stream,job) if expose_job else (pi,stream))
     finally:
         if initialized:
             K.DeleteProcThreadAttributeList(attrs)
@@ -1365,6 +1392,9 @@ def contained_process(cmd, *, env, capture_stdout=False, cwd=None, inherit_outpu
         if read_fd is not None:os.close(read_fd)
         if null is not None:null.close()
         if stream is not None:stream.close()
+        if control_read is not None:os.close(control_read)
+        if control_write is not None:os.close(control_write)
+        if control is not None:control.close()
         for fd in output_fds:os.close(fd)
 
 
@@ -1402,17 +1432,20 @@ def job_active_count(job):
     return info.ActiveProcesses
 
 
-def stop_owned_job(job):
+def stop_owned_job(job,observation=None):
     """Only the live creator's private handle can reach this function."""
+    if observation is not None:observation["issued"]=None
     if job_active_count(job):
         if not K.TerminateJobObject(job,130):
             raise C.WinError(C.get_last_error())
+        if observation is not None:observation["issued"]=True
         deadline=time.monotonic()+5
         while job_active_count(job):
             if time.monotonic()>=deadline:
                 raise OSError("Owned job cleanup not verified")
             time.sleep(.025)
         return True
+    if observation is not None:observation["issued"]=False
     return False
 
 
@@ -1548,6 +1581,376 @@ def run_owned(a):
           "ownership":"local_job","tree_cleanup_verified":True,
           "force_termination_issued":cancelled},sys.stderr)
     return effective
+
+
+def exact_id(value):
+    return isinstance(value,str) and re.fullmatch(r"[a-f0-9]{32}",value) is not None
+
+
+def cooperative_row(db,tid):
+    return db.execute("""SELECT t.*,c.request_id,c.phase,c.graceful_requested,
+        c.graceful_claimed,c.graceful_ack,c.force_requested,c.force_claimed,
+        c.observed_outcome,c.provider_outcome,c.wire_reason,c.local_exit,c.cleanup_verified,
+        c.force_issued,c.control_verified
+        FROM tasks t JOIN cooperative_turns c ON c.task_id=t.id WHERE t.id=?""",(tid,)).fetchone()
+
+
+def turn_cancel_decision(row,rid,force=False):
+    if row is None or row["mode"]!="acpx-owned":return "not_cooperative"
+    if row["request_id"]!=rid:return "wrong_request"
+    if row["ended"] is not None or row["phase"]=="terminal":return "settled"
+    if queue_worker_state(row["worker_pid"],row["worker_creation"])!="live":return "owner_not_verified"
+    if queue_worker_state(row["pid"],row["creation"])!="live":return "child_not_verified"
+    if force and not row["graceful_claimed"]:return "graceful_not_attempted"
+    field="force_requested" if force else "graceful_requested"
+    return "already_requested" if row[field] else "eligible"
+
+
+def cancel_turn(a):
+    if not exact_id(a.id) or not exact_id(a.request_id):
+        raise ValueError("Explicit task and request IDs required")
+    request=a.graceful or a.force
+    decision="not_cooperative"
+    if DB.exists():
+        # Missing table in an older database is not a request target. Preview
+        # and refusal do not create or upgrade any schema.
+        with read_connection() as db:
+            exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cooperative_turns'").fetchone()
+            if exists:
+                decision=turn_cancel_decision(cooperative_row(db,a.id),a.request_id,a.force)
+        if request and decision=="eligible":
+            with connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row=cooperative_row(db,a.id)
+                decision=turn_cancel_decision(row,a.request_id,a.force)
+                if decision=="eligible":
+                    column="force_requested" if a.force else "graceful_requested"
+                    changed=db.execute(f"""UPDATE cooperative_turns SET {column}=?
+                        WHERE task_id=? AND request_id=? AND phase<>'terminal' AND {column} IS NULL""",
+                        (utc(),a.id,a.request_id)).rowcount
+                    decision="requested" if changed==1 else "ownership_changed"
+    emit({"task_id":a.id,"request_id":a.request_id,"decision":decision,
+          "mode":"force" if a.force else "graceful" if a.graceful else "preview",
+          "termination_confirmed":False})
+    return 0 if decision in ("eligible","requested","already_requested") else 2
+
+
+def turn_owner(db,tid,rid,owner):
+    row=cooperative_row(db,tid)
+    if (row is None or row["mode"]!="acpx-owned" or row["ended"] is not None
+            or row["request_id"]!=rid or
+            (row["worker_pid"],row["worker_creation"],row["pid"],row["creation"])!=owner):
+        raise ValueError("Cooperative owner changed")
+    return row
+
+
+def claim_turn_action(tid,rid,owner):
+    """Claim before pipe write or force. A lost owner never retries a claim."""
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row=turn_owner(db,tid,rid,owner)
+        if row["phase"]=="terminal":return None
+        for action in ("graceful","force"):
+            requested,claimed=action+"_requested",action+"_claimed"
+            if row[requested] and not row[claimed]:
+                if action=="force" and not row["graceful_claimed"]:
+                    raise ValueError("Force without graceful claim")
+                db.execute(f"UPDATE cooperative_turns SET {claimed}=? WHERE task_id=?",(utc(),tid))
+                return action
+    return None
+
+
+def terminal_evidence(frame):
+    """Allowlist the control protocol, not arbitrary provider text."""
+    fields={"type","requestId","outcome","cancellationRequested","providerCancellationConfirmed",
+            "promptObserved","toolEvents","shutdown","promptCount","terminalWireCount",
+            "terminalWireReason","wireCancelCount"}
+    if set(frame)!=fields:raise ValueError("Invalid terminal inventory")
+    for key in ("cancellationRequested","providerCancellationConfirmed","promptObserved"):
+        if type(frame[key]) is not bool:raise ValueError("Invalid terminal flag")
+    for key in ("toolEvents","promptCount","terminalWireCount","wireCancelCount"):
+        if type(frame[key]) is not int or not 0<=frame[key]<=1000000:
+            raise ValueError("Invalid terminal counter")
+    outcome=frame["outcome"]
+    if outcome not in ("completed","provider_cancelled","cancelled_before_dispatch","failed","unknown"):
+        raise ValueError("Invalid terminal outcome")
+    reason=frame["terminalWireReason"]
+    # Do not persist arbitrary provider stop strings.
+    if reason not in (None,"end_turn","cancelled","max_tokens","max_turn_requests","refusal"):
+        reason=None
+    if frame["providerCancellationConfirmed"]!=(outcome=="provider_cancelled"):
+        raise ValueError("Conflicting cancellation proof")
+    if frame["shutdown"] not in ("not_started","completed","unverified"):
+        raise ValueError("Invalid shutdown")
+    if frame["toolEvents"] or frame["shutdown"]=="unverified":
+        return "unknown",None
+    if outcome in ("completed","provider_cancelled"):
+        expected="end_turn" if outcome=="completed" else "cancelled"
+        if (frame["promptCount"]!=1 or frame["terminalWireCount"]!=1 or reason!=expected
+                or frame["shutdown"]!="completed"):
+            raise ValueError("Uncorrelated terminal outcome")
+    elif outcome=="cancelled_before_dispatch":
+        if (not frame["cancellationRequested"] or frame["promptObserved"] or frame["promptCount"] or
+                frame["terminalWireCount"] or frame["wireCancelCount"]):
+            raise ValueError("Dispatch evidence conflicts with cancellation")
+    elif outcome=="failed":
+        # Runtime failure without correlated terminal proof is not an agent failure.
+        outcome="unknown"
+    return outcome,reason
+
+
+def accept_turn_frame(tid,rid,owner,frame):
+    if not isinstance(frame,dict) or frame.get("requestId")!=rid:
+        raise ValueError("Wrong control identity")
+    kind=frame.get("type")
+    with connection() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row=turn_owner(db,tid,rid,owner)
+        if row["phase"]=="terminal":raise ValueError("Frame after terminal")
+        if kind in ("admitted","prompt_dispatched","prompt_observed"):
+            if set(frame)!={"type","requestId"}:raise ValueError("Invalid control frame")
+            if kind=="admitted":
+                if row["phase"]!="registered":raise ValueError("Duplicate admission")
+                phase="admitted"
+            else:
+                if row["phase"] not in ("admitted","dispatched"):raise ValueError("Dispatch before admission")
+                phase="dispatched"
+            db.execute("UPDATE cooperative_turns SET phase=? WHERE task_id=?",(phase,tid))
+        elif kind=="cancel_receipt":
+            if (set(frame)!={"type","requestId","decision","terminationConfirmed"} or
+                    frame["terminationConfirmed"] is not False or
+                    frame["decision"] not in ("requested","already_requested","settled") or
+                    not row["graceful_claimed"]):
+                raise ValueError("Invalid cancellation receipt")
+            if frame["decision"] in ("requested","already_requested"):
+                db.execute("UPDATE cooperative_turns SET graceful_ack=coalesce(graceful_ack,?) WHERE task_id=?",(utc(),tid))
+        elif kind=="terminal":
+            outcome,reason=terminal_evidence(frame)
+            if frame["cancellationRequested"] and not row["graceful_claimed"]:
+                raise ValueError("Unclaimed cancellation")
+            if outcome!="unknown" and row["phase"]=="registered":
+                raise ValueError("Terminal before admission")
+            db.execute("""UPDATE cooperative_turns SET phase='terminal',observed_outcome=?,wire_reason=?
+                WHERE task_id=?""",(outcome,reason,tid))
+        else:
+            raise ValueError("Unrecognized control frame")
+
+
+def cooperative_io(reader,writer,initial):
+    def unique_pairs(pairs):
+        value={}
+        for key,item in pairs:
+            if key in value:raise ValueError("Duplicate control key")
+            value[key]=item
+        return value
+    incoming=thread_queue.Queue(maxsize=32)
+    outgoing=thread_queue.Queue(maxsize=2)
+    failures=[]
+    outgoing.put_nowait(initial)
+    def read_frames():
+        try:
+            while True:
+                line=reader.readline(4097)
+                if not line:break
+                if len(line)>4096 or not line.endswith(b"\n"):
+                    raise ValueError("Invalid bridge frame size")
+                incoming.put_nowait(json.loads(line,object_pairs_hook=unique_pairs))
+        except (OSError,ValueError,thread_queue.Full):
+            failures.append("read")
+    def write_frames():
+        try:
+            while True:
+                value=outgoing.get()
+                if value is None:return
+                raw=(json.dumps(value,ensure_ascii=False)+"\n").encode("utf-8")
+                while raw:
+                    n=writer.write(raw)
+                    if not n:raise OSError("Control pipe closed")
+                    raw=raw[n:]
+        except (OSError,ValueError):
+            failures.append("write")
+    threads=[threading.Thread(target=read_frames,daemon=True),
+             threading.Thread(target=write_frames,daemon=True)]
+    for thread in threads:thread.start()
+    return incoming,outgoing,failures,threads
+
+
+def drain_turn_frames(incoming,tid,rid,owner):
+    while True:
+        try:frame=incoming.get_nowait()
+        except thread_queue.Empty:return
+        accept_turn_frame(tid,rid,owner,frame)
+
+
+def run_cooperative(a):
+    """Restricted isolated text-only turn. No arbitrary existing session."""
+    if a.agent not in ("fixture","copilot") or not 1<=a.timeout<=86400:
+        raise ValueError("Unsupported cooperative adapter or timeout")
+    if not Path(a.cwd).is_dir():raise ValueError("Project label must be an existing directory")
+    with a.file.open("rb") as stream:raw=stream.read(256*1024+1)
+    if len(raw)>256*1024:raise ValueError("Prompt exceeds size limit")
+    text=raw.decode("utf-8-sig")
+    if not text.strip():raise ValueError("Empty prompt")
+    package=Path(exe("acpx.cmd")).parent/"node_modules/acpx"
+    meta=json.loads((package/"package.json").read_text(encoding="utf-8"))
+    bridge=ROOT/"bin/agent_notify_acpx.mjs"
+    if (meta.get("name")!="acpx" or meta.get("version") not in ("0.23.0","0.24.0")
+            or not bridge.is_file() or not (package/"dist/runtime.js").is_file()):
+        raise ValueError("Qualified bridge and ACPX package required")
+    if a.agent=="fixture" and not (ROOT/"experiments/acpx-turn-cancellation/fixture.mjs").is_file():
+        raise ValueError("Fixture available only in source checkout")
+    node=exe("node.exe")
+    a.notify=(a.agent!="fixture") if a.notify is None else a.notify
+    if os.environ.get("AGENT_NOTIFY_MUTE")=="1":a.notify=False
+    rid=uuid.uuid4().hex
+    tid=new_task(a,"acpx-owned",request_id=rid)
+    with Handle(os.getpid(),query_image=False) as h:owner=(os.getpid(),h.creation)
+    emit({"task_id":tid,"request_id":rid,"event":"registered","ownership":"local_job",
+          "isolated_workspace":True,"receipt_only":True},sys.stderr)
+    # Runtime store can contain provider-managed history. Keep it disposable
+    # and separate from the task registry, never publish or print it.
+    import tempfile
+    code=None
+    cleanup=False
+    forced=False
+    force_observation={"issued":False}
+    stage="cooperative_spawn"
+    launch_state={"state":"not_attempted"}
+    try:
+        with tempfile.TemporaryDirectory(prefix="notifier-owned-turn-") as directory:
+            cmd=[node,str(bridge),str(package),directory,a.agent,str(a.timeout*1000)]
+            with contained_process(cmd,env=observer_environment(notify=a.notify),cwd=directory,
+                    capture_stdout=True,expose_job=True,control_input=True,launch_state=launch_state) as (pi,reader,job,writer):
+                creation=process_creation(pi.hProcess)
+                mark_running(tid,pi.dwProcessId,creation)
+                owner=(*owner,pi.dwProcessId,creation)
+                stage="cooperative_wait"
+                incoming,outgoing,failures,threads=cooperative_io(reader,writer,
+                    {"type":"start","requestId":rid,"text":text})
+                try:
+                    terminal_seen_at=None
+                    while True:
+                        wait=K.WaitForSingleObject(pi.hProcess,250)
+                        drain_turn_frames(incoming,tid,rid,owner)
+                        if wait==0:break
+                        if wait!=258:raise C.WinError(C.get_last_error())
+                        if failures:raise OSError("Cooperative pipe interrupted")
+                        with read_connection() as db:
+                            row=turn_owner(db,tid,rid,owner)
+                        if row["phase"]=="terminal":
+                            terminal_seen_at=terminal_seen_at or time.monotonic()
+                            if time.monotonic()-terminal_seen_at>10:
+                                raise OSError("Bridge exit after terminal observation unverified")
+                            continue
+                        pending=any(row[name+"_requested"] and not row[name+"_claimed"]
+                                    for name in ("graceful","force"))
+                        action=claim_turn_action(tid,rid,owner) if pending else None
+                        if action=="graceful":
+                            outgoing.put_nowait({"type":"cancel","requestId":rid})
+                        elif action=="force":
+                            # Terminal evidence observed before escalation wins.
+                            drain_turn_frames(incoming,tid,rid,owner)
+                            with read_connection() as db:
+                                row=turn_owner(db,tid,rid,owner)
+                            if row["phase"]!="terminal" and K.WaitForSingleObject(pi.hProcess,0)==258:
+                                forced=stop_owned_job(job,force_observation)
+                                break
+                    stage="cooperative_cleanup"
+                    result=W.DWORD()
+                    if K.WaitForSingleObject(pi.hProcess,5000)!=0 or not K.GetExitCodeProcess(pi.hProcess,C.byref(result)):
+                        raise OSError("Bridge exit unverified")
+                    code=result.value
+                    stop_owned_job(job)
+                    cleanup=True
+                    threads[0].join(5)
+                    if threads[0].is_alive():raise OSError("Bridge output drain unverified")
+                    drain_turn_frames(incoming,tid,rid,owner)
+                    if failures:raise OSError("Cooperative pipe interrupted")
+                finally:
+                    try:outgoing.put_nowait(None)
+                    except thread_queue.Full:pass
+            for thread in threads:thread.join(2)
+            if any(thread.is_alive() for thread in threads):
+                raise OSError("Bridge thread cleanup unverified")
+        stage="cooperative_finalize"
+        with connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=turn_owner(db,tid,rid,owner)
+            outcome=row["observed_outcome"] or "unknown"
+            provider_outcome="not_dispatched" if outcome=="cancelled_before_dispatch" else outcome
+            db.execute("""UPDATE cooperative_turns SET phase='terminal',provider_outcome=?,
+                local_exit=?,cleanup_verified=1,force_issued=?,control_verified=?
+                WHERE task_id=?""",(provider_outcome,code,int(forced),int(row["observed_outcome"] is not None),tid))
+        consistent=(outcome=="completed" and code==0 or
+                    outcome in ("provider_cancelled","cancelled_before_dispatch") and code==130)
+        state=("process_succeeded" if outcome=="completed" else "cancelled") if consistent else (
+            "cancelled" if forced and code==130 else "agent_outcome_unknown")
+        effective=0 if state=="process_succeeded" else 130 if state=="cancelled" else code or 1
+        if not event(tid,state,code):
+            raise ValueError("Cooperative terminal event unverified")
+        emit({"task_id":tid,"request_id":rid,"state":state,"provider_outcome":provider_outcome,"turn_outcome":outcome,
+              "exit_code":code,"effective_exit_code":effective,"tree_cleanup_verified":True,
+              "force_termination_issued":forced,"terminal_consistent":consistent},sys.stderr)
+        return effective
+    except (OSError,ValueError,sqlite3.Error,KeyboardInterrupt,thread_queue.Full) as exc:
+        data=run_diagnostic(tid,stage,exc)
+        if cleanup:
+            try:
+                with connection() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    row=turn_owner(db,tid,rid,owner)
+                    observed_force=force_observation["issued"]
+                    db.execute("""UPDATE cooperative_turns SET local_exit=?,cleanup_verified=1,force_issued=?
+                        WHERE task_id=?""",(code,None if observed_force is None else int(observed_force),tid))
+            except (OSError,ValueError,sqlite3.Error):
+                data["cleanup_persistence_unverified"]=True
+        # Preserve evidence already committed by the owner; never invent
+        # completion from job closure, and do not replay a possibly sent prompt.
+        try:
+            event(tid,"monitor_interrupted",code,final=False,key="monitor_interrupted:cooperative")
+        except (OSError,ValueError,sqlite3.Error):
+            data["interruption_event_unverified"]=True
+        effective=130 if isinstance(exc,KeyboardInterrupt) else 1
+        emit({"task_id":tid,"request_id":rid,"state":"monitor_interrupted",
+              "exit_code":code,"effective_exit_code":effective,"tree_cleanup_verified":cleanup,
+              "force_termination_issued":force_observation["issued"],"retry_automatically":False,**data},sys.stderr)
+        return effective
+
+
+def interruption_plan(a):
+    # Read-only assessment; not permission to settle a task or infer provider outcome.
+    result=[]
+    total=0
+    if not 1<=a.limit<=1000:raise ValueError("Invalid interruption plan limit")
+    if DB.exists():
+        with read_connection() as db:
+            db.execute("BEGIN")
+            tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "tasks" in tables:
+                total=db.execute("SELECT count(*) FROM tasks WHERE ended IS NULL").fetchone()[0]
+                for row in db.execute("SELECT * FROM tasks WHERE ended IS NULL ORDER BY started,id LIMIT ?",(a.limit,)):
+                    worker=queue_worker_state(row["worker_pid"],row["worker_creation"])
+                    child=observed_child_identity(row["pid"],row["creation"])
+                    decision=("owner_live" if worker=="live" else
+                              "owner_unverified" if worker!="gone" else
+                              "child_live" if child=="live" else
+                              "child_unverified" if child=="unknown" else
+                              "interrupted_outcome_unknown")
+                    entry={"task_id":row["id"],"mode":row["mode"],"stored_state":row["state"],
+                           "worker_identity":worker,"child_identity":child,"decision":decision,
+                           "retry_automatically":False}
+                    if row["mode"]=="acpx-owned" and "cooperative_turns" in tables:
+                        turn=cooperative_row(db,row["id"])
+                        if turn is not None:
+                            entry["cooperative_evidence"]={k:turn[k] for k in (
+                                "phase","observed_outcome","provider_outcome","local_exit",
+                                "cleanup_verified","control_verified","graceful_claimed","force_claimed","force_issued")}
+                    result.append(entry)
+            native_active=db.execute("SELECT count(*) FROM native_sessions WHERE active=1").fetchone()[0] if "native_sessions" in tables else 0
+    else:native_active=0
+    emit({"tasks":result,"total_unsettled":total,"truncated":len(result)<total,
+          "active_native_session_records":native_active,"changed":False})
+    return 0
 
 
 def run_contained_watcher(cmd, *, env, timeout):
@@ -1802,7 +2205,7 @@ def register_attach(a,h):
         existing=db.execute("SELECT * FROM tasks WHERE pid=? AND creation=? AND ended IS NULL",
                             (a.pid,h.creation)).fetchone()
         if existing:
-            if existing["mode"]=="owned":
+            if existing["mode"] in ("owned","acpx-owned"):
                 raise AttachOwnerUnverified("An owned job cannot transfer its private job handle")
             owner_state=queue_worker_state(existing["worker_pid"],existing["worker_creation"])
             if owner_state=="unknown":
@@ -1885,6 +2288,9 @@ def status(a):
             d = dict(r)
             diagnostic=db.execute("SELECT stage,error_type,errno,winerror FROM run_diagnostics WHERE task_id=?",(r["id"],)).fetchone()
             if diagnostic is not None: d["run_diagnostic"]=dict(diagnostic)
+            if r["mode"]=="acpx-owned" and getattr(a,"status_schema",2)==2:
+                turn=db.execute("SELECT * FROM cooperative_turns WHERE task_id=?",(r["id"],)).fetchone()
+                if turn is not None:d["cooperative_turn"]=dict(turn)
             if r["mode"]=="acpx-queue":
                 q=db.execute("SELECT record_id,request_id,session_name FROM queued_requests WHERE task_id=?",(r["id"],)).fetchone()
                 if q is not None: d["queue"]=dict(q)
@@ -2022,6 +2428,20 @@ def main():
     cancel.add_argument("id")
     cancel.add_argument("--force",action="store_true",help="Request forced local tree termination by its live owner")
     cancel.set_defaults(fn=cancel_owned)
+    co=sub.add_parser("run-cooperative",help="Restricted one-shot ACPX bridge; receipt only, explicit response timeout")
+    common(co)
+    co.add_argument("--file",required=True,type=Path)
+    co.add_argument("--timeout",required=True,type=int,help="Explicit ACPX response timeout in seconds")
+    co.set_defaults(fn=run_cooperative)
+    cc=sub.add_parser("cancel-turn",help="Preview or request cancellation of an exact owned ACPX turn")
+    cc.add_argument("id");cc.add_argument("--request-id",required=True)
+    choice=cc.add_mutually_exclusive_group()
+    choice.add_argument("--graceful",action="store_true")
+    choice.add_argument("--force",action="store_true")
+    cc.set_defaults(fn=cancel_turn)
+    cr=sub.add_parser("interruption-plan",help="Read-only unresolved execution identity assessment; never replay")
+    cr.add_argument("--limit",type=int,default=100)
+    cr.set_defaults(fn=interruption_plan)
     t=sub.add_parser("attach"); common(t)
     t.add_argument("--pid",type=int,required=True)
     t.add_argument("--creation",required=True); t.add_argument("--image",required=True)

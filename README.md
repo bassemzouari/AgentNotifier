@@ -56,6 +56,25 @@ lingering local descendants when the root or monitor exits. It is not
 graceful provider cancellation, an isolation sandbox or a remote-service
 shutdown guarantee. See [ownership limits](docs/architecture.md#opt-in-owned-local-execution-trees).
 
+### Restricted cooperative ACPX cancellation (development)
+
+The new receipt-only mode uses a disposable workspace and the qualified
+installed Copilot ACPX runtime. It accepts a prompt file and an explicit
+response timeout; the project path is only a registry label.
+
+    python $n run-cooperative --agent copilot --cwd $project --file $promptFile --timeout 120
+    python $n cancel-turn TASK_ID --request-id REQUEST_ID
+    python $n cancel-turn TASK_ID --request-id REQUEST_ID --graceful
+    python $n cancel-turn TASK_ID --request-id REQUEST_ID --force
+    python $n interruption-plan
+
+The first cancel command previews. Graceful and force requests are explicit;
+force is available only after a graceful claim, never automatic. Inspect
+the final receipt and status to distinguish provider outcome from local
+termination and cleanup. This interface is not intended for persistent
+sessions, tool-using coding workloads, or forwarding the agent answer.
+See [architecture](docs/architecture.md#restricted-cooperative-acpx-turns-development).
+
 ## Requirements
 
 - Windows 11 x64 (Windows Server 2022 and 2025 pass automated tests only)
