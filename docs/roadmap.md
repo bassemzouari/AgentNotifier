@@ -11,6 +11,7 @@
 | v0.7.0 | Release hardening and public-readiness review |
 | v0.8.0 | First public release (pre-1.0) |
 | v0.8.1 | Process identity, structured outcomes, resource metrics, ACPX compatibility |
+| v0.8.2 | Opt-in ownership and cancellation, audited recovery and native observation history; release candidate pending release gates |
 | v1.0.0 | Stable verified release |
 
 Keep changes in feature branches; use separate worktrees for concurrent agents.

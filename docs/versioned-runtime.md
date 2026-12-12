@@ -90,8 +90,9 @@ Format 2 adds only agent_notify_acpx.mjs. Distribution format 3 packages that
 module and the migration tool; older distribution formats remain verifiable.
 The new helper verifies both runtime formats without changing prior manifests.
 The stable launchers themselves are unchanged. Extra, missing or changed
-payload files remain errors. The bridge is included for development
-qualification; this does not introduce a production provider-cancellation CLI.
+payload files remain errors. The candidate includes the restricted
+receipt-only cooperative ACPX command; this is not a general provider
+cancellation interface for persistent or tool-using workloads.
 
 A fresh format-3 installation initializes the compatible helper. For an existing
 installation using the exact qualified predecessor, use the new distribution's
@@ -130,9 +131,11 @@ format 3 and the new manager to activate it with the unchanged generation
 precondition. Rollback to a retained format-1 release uses the same generation
 guard. The older portable installer is deliberately not allowed to stage
 against the modified bootstrap. Use the new manager for subsequent operations.
-Source staging of a format-2 runtime requires explicit --release-format 2;
-packaging a format-3 distribution requires --format 3. No new runtime format
-is silently selected from the presence of a file.
+Current source staging defaults to runtime format 2, and current packaging
+requires distribution format 3. The old explicit --release-format 2 and
+--format 3 arguments remain accepted. Previously built legacy distributions
+and retained releases remain verifiable; the current source cannot be built
+through the CLI into an incomplete legacy inventory.
 
 Production migration is not authorized by successful fixture tests alone.
 Quiescence and the exact installed predecessor must be checked on the actual

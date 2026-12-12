@@ -33,7 +33,7 @@ class InventoryTests(unittest.TestCase):
         (self.source/"bin"/"agent-toast.exe").write_bytes(b"fixture")
         (self.source/"bin"/"agent_notify_acpx.mjs").write_text("export {};\n",encoding="utf-8")
         manager.initialize(self.root)
-        manager.stage(self.root,"0.8.2-dev.2",self.source)
+        manager.stage(self.root,"0.8.2-dev.2",self.source,release_format=1)
         manager.activate(self.root,"0.8.2-dev.2",0)
         # Synthetic prior helper has the old format constraint. Actual pinned
         # predecessor bytes are exercised separately in real archive rehearsal.

@@ -62,7 +62,7 @@ print(json.dumps({{"db": str(DB), "legacy": True}}))
         self.temp.cleanup()
 
     def prepare(self):
-        return migration.prepare(self.root, "0.2.0-dev.3", self.candidate)
+        return migration.prepare(self.root, "0.2.0-dev.3", self.candidate, release_format=1)
 
     def invoke(self, name="agent-notify.py"):
         child = subprocess.run([sys.executable, str(self.root / "bin" / name)],
@@ -76,6 +76,32 @@ print(json.dumps({{"db": str(DB), "legacy": True}}))
     def assert_legacy(self):
         for name, data in self.original.items():
             self.assertEqual((self.root / "bin" / name).read_bytes(), data)
+
+    def test_extended_candidate_adoption_and_rollback(self):
+        bridge=self.candidate/"bin/agent_notify_acpx.mjs"
+        bridge.write_bytes(b"export {};")
+        version="0.8.2-rc.1"
+        migration.prepare(self.root,version,self.candidate)
+        prepared=self.root/migration.JOURNAL/"prepared"
+        _,manifest=store.verify_release(prepared,version)
+        self.assertEqual(manifest["format"],2)
+        original=config.atomic_write
+        def fail(path,*args,**kwargs):
+            if path==self.root/"releases"/version/"manifest.json":
+                raise OSError("fixture interruption after bridge copy")
+            return original(path,*args,**kwargs)
+        with patch.object(config,"atomic_write",side_effect=fail):
+            with self.assertRaises(OSError):
+                migration.apply(self.root,True)
+        dest=self.root/"releases"/version/"bin/agent_notify_acpx.mjs"
+        self.assertEqual(dest.read_bytes(),bridge.read_bytes())
+        migration.recover(self.root,True)
+        migration.apply(self.root,True)
+        manager.activate(self.root,version,1)
+        self.assertEqual(self.invoke()["legacy"],False)
+        manager.rollback(self.root,2)
+        self.assertEqual(self.invoke()["legacy"],True)
+        self.assertEqual(dest.read_bytes(),bridge.read_bytes())
 
     def test_plan_and_prepare_do_not_replace_entrypoints(self):
         self.assertTrue(migration.plan(self.root)["ready"])

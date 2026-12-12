@@ -40,6 +40,16 @@ class VerifyArchiveTests(unittest.TestCase):
                 if extra:
                     z.writestr(extra,b"unexpected")
         return hashlib.sha256(self.path.read_bytes()).hexdigest()
+    def test_current_packager_cannot_select_legacy_distribution(self):
+        import inspect
+        import package_release as builder
+        self.assertEqual(inspect.signature(builder.package).parameters["format_number"].default,3)
+        with patch.object(builder,"git") as git_call:
+            with self.assertRaisesRegex(ValueError,"requires distribution format 3"):
+                builder.package("0.8.2-rc.1",self.path,format_number=2)
+            git_call.assert_not_called()
+        self.assertFalse(self.path.exists())
+
     def test_valid_archive_without_executing(self):
         digest=self.build()
         with patch.object(v.subprocess,"check_output") as call:

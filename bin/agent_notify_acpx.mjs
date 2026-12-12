@@ -1,5 +1,5 @@
 // Experimental single-turn bridge for the public ACPX runtime API.
-// This is not a session-wide cancel interface or an installed runtime command.
+// Internal bridge for the restricted cooperative supervisor; not a session-wide cancel interface.
 import { createInterface } from "node:readline";
 import { readFile, mkdir } from "node:fs/promises";
 import { resolve, join, dirname } from "node:path";

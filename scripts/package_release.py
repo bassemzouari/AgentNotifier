@@ -21,10 +21,10 @@ def git(*args):
     return subprocess.check_output(["git", "-C", str(ROOT), *args], timeout=30)
 
 
-def package(version, output, format_number=2):
+def package(version, output, format_number=3):
     version = store.version_name(version)
-    if type(format_number) is not int or format_number not in (2,3):
-        raise store.StoreError("Unsupported new distribution format")
+    if type(format_number) is not int or format_number != 3:
+        raise store.StoreError("Current source requires distribution format 3")
     names = portable.archive_inventory(format_number, version)
     output = store.safe(output)
     if output.exists():
@@ -76,7 +76,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--format",type=int,choices=(2,3),default=2)
+    parser.add_argument("--format",type=int,choices=(3,),default=3)
     a = parser.parse_args()
     try:
         print(json.dumps(package(a.version, a.output, a.format)))

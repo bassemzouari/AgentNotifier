@@ -54,7 +54,7 @@ def require_release_support(root, release_format):
             raise StoreError("Bootstrap inventory migration required")
 
 
-def stage(root: Path, version: str, source: Path = SOURCE, release_format=1):
+def stage(root: Path, version: str, source: Path = SOURCE, release_format=2):
     version = version_name(version)
     with locked(root) as root:
         names = release_inventory(release_format)
@@ -146,7 +146,7 @@ def main():
     sub.add_parser("status")
     p = sub.add_parser("stage")
     p.add_argument("version")
-    p.add_argument("--release-format",type=int,choices=(1,2),default=1)
+    p.add_argument("--release-format",type=int,choices=(2,),default=2)
     p = sub.add_parser("activate")
     p.add_argument("version")
     p.add_argument("--expect-generation", type=int, required=True)

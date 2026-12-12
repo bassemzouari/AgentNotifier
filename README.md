@@ -9,11 +9,18 @@ task/event store, and shows a Windows notification. Substantive tasks notify
 by default; routine diagnostics and explicitly muted tasks do not.
 
 It has no network code, telemetry or cloud service, and it does not store
-prompt or response text.
+prompt or response text in its task/event registry. Optional agent processes
+manage their own provider traffic and local history. Restricted cooperative
+execution passes a caller-supplied prompt through private pipes and a temporary
+ACPX workspace; that workspace may contain provider-managed history.
 
 ## Status
 
-v0.8.1 is a pre-1.0 maintenance release for Windows 11 x64.
+v0.8.1 remains the supported pre-1.0 public release for Windows 11 x64.
+This branch prepares v0.8.2-rc.1, a release candidate consolidating
+opt-in ownership, cancellation, reconciliation and native observation history.
+The candidate is not the latest supported release; the new commands below
+require the candidate, not the v0.8.1 download.
 The wrapper, native hooks and recovery task run daily on the maintainer's
 Windows 11 workstation, and each release archive is installed and tested in a
 disposable location. Hosted CI builds and tests on Windows Server 2022 and 2025. Read [Limitations](#limitations) before relying on it.
@@ -142,7 +149,12 @@ only for the integrations that use them.
    scheduled tasks or services.
 
 Upgrades, rollback and decommissioning are covered in
-[portable installation](docs/portable-installation.md).
+[portable installation](docs/portable-installation.md). The release candidate
+uses distribution format 3. Existing managed format-1 installations require
+an explicit [bootstrap migration](docs/versioned-runtime.md#extended-payload-inventory-and-bootstrap-migration)
+during a quiescent maintenance window; a normal stage operation refuses an
+incompatible bootstrap. New users can install the candidate into a separate
+disposable root without changing existing hooks or the supported runtime.
 
 ## Use
 
