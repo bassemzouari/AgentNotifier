@@ -1782,6 +1782,15 @@ def drain_turn_frames(incoming,tid,rid,owner):
         accept_turn_frame(tid,rid,owner,frame)
 
 
+def cooperative_result(outcome,code,forced):
+    consistent=(outcome=="completed" and code==0 or
+                outcome in ("provider_cancelled","cancelled_before_dispatch") and code==130)
+    state=("process_succeeded" if outcome=="completed" else "cancelled") if consistent else (
+        "cancelled" if forced and code==130 else "agent_outcome_unknown")
+    effective=0 if state=="process_succeeded" else 130 if state=="cancelled" else code or 1
+    return state,effective,consistent
+
+
 def run_cooperative(a):
     """Restricted isolated text-only turn. No arbitrary existing session."""
     if a.agent not in ("fixture","copilot") or not 1<=a.timeout<=86400:
@@ -1881,11 +1890,7 @@ def run_cooperative(a):
             db.execute("""UPDATE cooperative_turns SET phase='terminal',provider_outcome=?,
                 local_exit=?,cleanup_verified=1,force_issued=?,control_verified=?
                 WHERE task_id=?""",(provider_outcome,code,int(forced),int(row["observed_outcome"] is not None),tid))
-        consistent=(outcome=="completed" and code==0 or
-                    outcome in ("provider_cancelled","cancelled_before_dispatch") and code==130)
-        state=("process_succeeded" if outcome=="completed" else "cancelled") if consistent else (
-            "cancelled" if forced and code==130 else "agent_outcome_unknown")
-        effective=0 if state=="process_succeeded" else 130 if state=="cancelled" else code or 1
+        state,effective,consistent=cooperative_result(outcome,code,forced)
         if not event(tid,state,code):
             raise ValueError("Cooperative terminal event unverified")
         emit({"task_id":tid,"request_id":rid,"state":state,"provider_outcome":provider_outcome,"turn_outcome":outcome,
@@ -1917,6 +1922,228 @@ def run_cooperative(a):
         return effective
 
 
+def reconciliation_hash(kind, row, evidence):
+    # A review precondition, not an authentication token. Bind to the exact
+    # local database and snapshot; never print project or raw event data.
+    raw=json.dumps([str(DB.resolve()),kind,dict(row),evidence],sort_keys=True,
+                   ensure_ascii=True,separators=(",",":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def verified_cooperative_recovery(turn):
+    """Reuse only the final evidence previously committed by the owner."""
+    if turn is None or turn["phase"]!="terminal" or turn["cleanup_verified"]!=1:
+        return None
+    outcome=turn["provider_outcome"]
+    observed=turn["observed_outcome"]
+    code=turn["local_exit"]
+    force=turn["force_issued"]
+    control=turn["control_verified"]
+    if type(code) is not int or not 0<=code<=0xffffffff or force not in (0,1):
+        return None
+    if force and not turn["force_claimed"]:
+        return None
+    if outcome=="unknown":
+        if not ((control==0 and observed is None and turn["wire_reason"] is None) or
+                (control==1 and observed=="unknown")):
+            return None
+    else:
+        expected={"completed":("completed","end_turn"),
+                  "provider_cancelled":("provider_cancelled","cancelled"),
+                  "not_dispatched":("cancelled_before_dispatch",None)}.get(outcome)
+        if expected is None or control!=1 or (observed,turn["wire_reason"])!=expected:
+            return None
+        if outcome=="not_dispatched" and not turn["graceful_claimed"]:
+            return None
+    state,_,_=cooperative_result(observed or "unknown",code,bool(force))
+    return state,code,outcome
+
+
+def monitor_reconciliation(db,tid):
+    result={"kind":"monitor","task_id":tid,"decision":"unknown_task","changed":False}
+    tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"tasks","events"}<=tables:
+        result["decision"]="missing_registry_evidence"
+        return result
+    row=db.execute("SELECT * FROM tasks WHERE id=?",(tid,)).fetchone()
+    if row is None:return result
+    if row["ended"] is not None:
+        result["decision"]="settled"
+        return result
+    if row["mode"] not in ("native","acpx","attach","owned","acpx-owned"):
+        result["decision"]="requires_specialized_recovery"
+        return result
+    if row["state"] not in ("starting","running","cancel_requested"):
+        result["decision"]="unexpected_monitor_state"
+        return result
+    owner=queue_worker_state(row["worker_pid"],row["worker_creation"])
+    child=observed_child_identity(row["pid"],row["creation"])
+    result.update(worker_identity=owner,child_identity=child,provider_outcome="unknown",
+                  retry_automatically=False,monitor_only=True)
+    if owner!="gone":
+        result["decision"]="owner_"+owner
+        return result
+    if child not in ("gone","not_registered"):
+        result["decision"]="child_"+child
+        return result
+    if child=="not_registered" and row["state"]!="starting":
+        result["decision"]="inconsistent_child_registration"
+        return result
+    # Any existing unsuffixed process terminal is a contradiction when
+    # ended is NULL; never rewrite such a record on a reconciliation guess.
+    events=[dict(r) for r in db.execute("SELECT * FROM events WHERE task_id=? ORDER BY kind",(tid,))]
+    if row["exit_code"] is not None or any(e["kind"] in PROCESS_EVENTS or
+            e["kind"].endswith(":reconciled") for e in events):
+        result["decision"]="conflicting_terminal_evidence"
+        return result
+    turn=None
+    if row["mode"]=="acpx-owned":
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cooperative_turns'").fetchone():
+            turn=db.execute("SELECT * FROM cooperative_turns WHERE task_id=?",(tid,)).fetchone()
+        if turn is None:
+            result["decision"]="missing_cooperative_evidence"
+            return result
+    recovered=verified_cooperative_recovery(turn)
+    if turn is not None and turn["provider_outcome"] is not None and recovered is None:
+        result["decision"]="conflicting_cooperative_evidence"
+        return result
+    state,code,outcome=recovered or ("monitor_interrupted",None,"unknown")
+    result.update(decision="eligible",proposed_state=state,local_exit=code,provider_outcome=outcome,
+                  evidence="verified_owner_receipt" if recovered else "departed_monitor_identity",
+                  review_hash=reconciliation_hash("monitor",row,{"events":events,"turn":dict(turn) if turn else None}))
+    return result
+
+
+def native_reconciliation(db,sid):
+    result={"kind":"native","session_id":sid,"decision":"unknown_session","changed":False}
+    tables={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "native_sessions" not in tables:
+        result["decision"]="missing_registry_evidence"
+        return result
+    row=db.execute("SELECT * FROM native_sessions WHERE id=?",(sid,)).fetchone()
+    if row is None:return result
+    result.update(agent=row["agent"],sequence=row["sequence"],active_flag=bool(row["active"]))
+    if row["active"]==0:
+        result["decision"]="already_inactive"
+        return result
+    if row["active"]!=1 or type(row["sequence"]) is not int or row["sequence"]<1:
+        result["decision"]="conflicting_native_evidence"
+        return result
+    if not {"native_turn_ids","native_events"}<=tables:
+        result["decision"]="missing_registry_evidence"
+        return result
+    # This is repair of an inconsistent persisted lifecycle flag, not
+    # retirement of an external session based on elapsed time or a PID.
+    if row["agent"] not in native.STABLE_TURN_AGENTS or not exact_id(row["token"]):
+        result["decision"]="unbound_native_identity"
+        return result
+    mapping=[dict(r) for r in db.execute("""SELECT identity,sequence FROM native_turn_ids
+        WHERE session=? AND sequence=? ORDER BY identity""",(sid,row["sequence"]))]
+    if mapping!=[{"identity":row["token"],"sequence":row["sequence"]}]:
+        result["decision"]="ambiguous_native_identity"
+        return result
+    events=[dict(r) for r in db.execute("""SELECT * FROM native_events
+        WHERE session=? AND turn=? ORDER BY kind""",(sid,str(row["sequence"])))]
+    terminals=[e for e in events if e["kind"] in native.TERMINAL]
+    if not terminals:
+        result["decision"]="no_current_terminal_evidence"
+        return result
+    if len(terminals)!=1 or terminals[0]["observed"]!=row["updated"]:
+        result["decision"]="conflicting_native_evidence"
+        return result
+    result.update(decision="eligible",recorded_terminal_kind=terminals[0]["kind"],
+                  review_hash=reconciliation_hash("native",row,{"mapping":mapping,"events":events}),
+                  session_liveness="unknown",provider_outcome="not_inferred")
+    return result
+
+
+@contextmanager
+def reconciliation_write():
+    # No DDL or state-directory creation on refused/stale operations.
+    db=sqlite3.connect(DB.as_uri()+"?mode=rw",uri=True,timeout=15)
+    db.row_factory=sqlite3.Row
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+    finally:
+        db.close()
+
+
+def reconcile(a):
+    if not exact_id(a.id) or a.expect is not None and not re.fullmatch(r"[a-f0-9]{64}",a.expect):
+        raise ValueError("Explicit identity and review hash required")
+    if a.apply!=(a.expect is not None):
+        raise ValueError("Apply requires exact reviewed snapshot")
+    assess=monitor_reconciliation if a.kind=="monitor" else native_reconciliation
+    if not DB.exists():
+        emit({"kind":a.kind,"id":a.id,"decision":"missing_database","changed":False})
+        return 2 if a.apply else 0
+    with read_connection() as db:
+        db.execute("BEGIN")
+        result=assess(db,a.id)
+    if not a.apply:
+        emit(result)
+        return 0
+    if result["decision"]!="eligible" or result["review_hash"]!=a.expect:
+        result["apply_decision"]="refused_or_stale"
+        emit(result)
+        return 2
+    with reconciliation_write() as db:
+        result=assess(db,a.id)
+        if result["decision"]!="eligible" or result["review_hash"]!=a.expect:
+            result["apply_decision"]="refused_or_stale"
+        elif a.kind=="monitor":
+            db.execute("""CREATE TABLE IF NOT EXISTS monitor_reconciliations(
+                task_id TEXT PRIMARY KEY,review_hash TEXT NOT NULL,reconciled TEXT NOT NULL,
+                previous_state TEXT NOT NULL,worker_identity TEXT NOT NULL,child_identity TEXT NOT NULL,
+                evidence TEXT NOT NULL,provider_outcome TEXT NOT NULL)""")
+            row=db.execute("SELECT * FROM tasks WHERE id=?",(a.id,)).fetchone()
+            stamp=utc()
+            db.execute("INSERT INTO monitor_reconciliations VALUES(?,?,?,?,?,?,?,?)",
+                       (a.id,a.expect,stamp,row["state"],result["worker_identity"],result["child_identity"],
+                        result["evidence"],result["provider_outcome"]))
+            # Quiet retrospective event: never retry a claimed toast or
+            # manufacture a new notification from old history.
+            key=result["proposed_state"]+":reconciled"
+            db.execute("INSERT INTO events VALUES(?,?,?,'muted')",(a.id,key,stamp))
+            changed=db.execute("""UPDATE tasks SET state=?,ended=?,exit_code=?
+                WHERE id=? AND ended IS NULL AND worker_pid=? AND worker_creation=?
+                AND pid IS ? AND creation IS ?""",(result["proposed_state"],stamp,result["local_exit"],
+                a.id,row["worker_pid"],row["worker_creation"],row["pid"],row["creation"])).rowcount
+            if changed!=1:raise ValueError("Monitor ownership changed")
+            result.update(changed=True,apply_decision="monitor_closed",notification_sent=False)
+        else:
+            db.execute("""CREATE TABLE IF NOT EXISTS native_reconciliations(
+                session_id TEXT NOT NULL,sequence INTEGER NOT NULL,review_hash TEXT NOT NULL,
+                reconciled TEXT NOT NULL,recorded_terminal_kind TEXT NOT NULL,
+                PRIMARY KEY(session_id,sequence))""")
+            db.execute("INSERT INTO native_reconciliations VALUES(?,?,?,?,?)",
+                       (a.id,result["sequence"],a.expect,utc(),result["recorded_terminal_kind"]))
+            changed=db.execute("UPDATE native_sessions SET active=0 WHERE id=? AND sequence=? AND active=1",
+                               (a.id,result["sequence"])).rowcount
+            if changed!=1:raise ValueError("Native sequence changed")
+            result.update(changed=True,apply_decision="recorded_terminal_flag_repaired",notification_sent=False)
+    emit(result)
+    return 0 if result["changed"] else 2
+
+
+def native_interruption_plan(a):
+    if not 1<=a.limit<=1000:raise ValueError("Invalid plan limit")
+    result=[]
+    total=0
+    if DB.exists():
+        with read_connection() as db:
+            db.execute("BEGIN")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_sessions'").fetchone():
+                total=db.execute("SELECT count(*) FROM native_sessions WHERE active=1").fetchone()[0]
+                ids=[r[0] for r in db.execute("SELECT id FROM native_sessions WHERE active=1 ORDER BY updated,id LIMIT ?",(a.limit,))]
+                result=[native_reconciliation(db,sid) for sid in ids]
+    emit({"sessions":result,"total_active_records":total,"truncated":len(result)<total,
+          "changed":False,"session_liveness":"not_established"})
+    return 0
+
+
 def interruption_plan(a):
     # Read-only assessment; not permission to settle a task or infer provider outcome.
     result=[]
@@ -1945,6 +2172,11 @@ def interruption_plan(a):
                             entry["cooperative_evidence"]={k:turn[k] for k in (
                                 "phase","observed_outcome","provider_outcome","local_exit",
                                 "cleanup_verified","control_verified","graceful_claimed","force_claimed","force_issued")}
+                    if "events" in tables:
+                        review=monitor_reconciliation(db,row["id"])
+                        entry["reconciliation_decision"]=review["decision"]
+                        if review["decision"]=="eligible":
+                            entry["reconciliation_evidence"]=review["evidence"]
                     result.append(entry)
             native_active=db.execute("SELECT count(*) FROM native_sessions WHERE active=1").fetchone()[0] if "native_sessions" in tables else 0
     else:native_active=0
@@ -2163,7 +2395,8 @@ def history_plan(a):
     cutoff=(dt.datetime.now(dt.timezone.utc)-dt.timedelta(days=a.days)).isoformat()
     result={"mode":"preview","cutoff":cutoff,"eligible_tasks":0,"eligible_events":0,
             "excluded_active_tasks":0,"excluded_unsettled_tasks":0,
-            "excluded_queue_tasks":0,"excluded_scoped_tasks":0,"native_events_retained":0}
+            "excluded_queue_tasks":0,"excluded_scoped_tasks":0,"excluded_reconciled_tasks":0,
+            "excluded_cooperative_tasks":0,"native_events_retained":0}
     if DB.exists():
         with read_connection() as db:
             # Queue records remain permanent correlation evidence until an
@@ -2172,6 +2405,11 @@ def history_plan(a):
             scope_filter=" AND NOT EXISTS(SELECT 1 FROM scoped_observers o WHERE o.task_id=t.id)" if has_scopes else ""
             if has_scopes:
                 result["excluded_scoped_tasks"]=db.execute("SELECT COUNT(*) FROM scoped_observers").fetchone()[0]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='monitor_reconciliations' AND type='table'").fetchone():
+                scope_filter+=" AND NOT EXISTS(SELECT 1 FROM monitor_reconciliations m WHERE m.task_id=t.id)"
+                result["excluded_reconciled_tasks"]=db.execute("SELECT COUNT(*) FROM monitor_reconciliations").fetchone()[0]
+            scope_filter+=" AND t.mode!='acpx-owned'"
+            result["excluded_cooperative_tasks"]=db.execute("SELECT COUNT(*) FROM tasks WHERE mode='acpx-owned'").fetchone()[0]
             row=db.execute("""SELECT COUNT(*) AS tasks,
                 COALESCE(SUM((SELECT COUNT(*) FROM events e WHERE e.task_id=t.id)),0) AS events
                 FROM tasks t WHERE t.ended IS NOT NULL AND t.ended < ?
@@ -2286,6 +2524,9 @@ def status(a):
         result = []
         for r in rows:
             d = dict(r)
+            if getattr(a,"status_schema",2)==2 and db.execute("SELECT 1 FROM sqlite_master WHERE name='monitor_reconciliations' AND type='table'").fetchone():
+                reconciliation=db.execute("SELECT * FROM monitor_reconciliations WHERE task_id=?",(r["id"],)).fetchone()
+                if reconciliation is not None:d["reconciliation"]=dict(reconciliation)
             diagnostic=db.execute("SELECT stage,error_type,errno,winerror FROM run_diagnostics WHERE task_id=?",(r["id"],)).fetchone()
             if diagnostic is not None: d["run_diagnostic"]=dict(diagnostic)
             if r["mode"]=="acpx-owned" and getattr(a,"status_schema",2)==2:
@@ -2442,6 +2683,12 @@ def main():
     cr=sub.add_parser("interruption-plan",help="Read-only unresolved execution identity assessment; never replay")
     cr.add_argument("--limit",type=int,default=100)
     cr.set_defaults(fn=interruption_plan)
+    rec=sub.add_parser("reconcile",help="Preview or explicitly reconcile a departed monitor or inconsistent native flag")
+    rec.add_argument("kind",choices=("monitor","native"));rec.add_argument("id")
+    rec.add_argument("--apply",action="store_true");rec.add_argument("--expect")
+    rec.set_defaults(fn=reconcile)
+    np=sub.add_parser("native-interruption-plan",help="Read-only native active record evidence assessment")
+    np.add_argument("--limit",type=int,default=100);np.set_defaults(fn=native_interruption_plan)
     t=sub.add_parser("attach"); common(t)
     t.add_argument("--pid",type=int,required=True)
     t.add_argument("--creation",required=True); t.add_argument("--image",required=True)

@@ -211,3 +211,64 @@ but do not understand the cooperative control interface. Settle cooperative
 executions before downgrading. Keep the compatible bootstrap for mixed
 release inventories. Actual deployment requires a verified package and
 quiescent bootstrap migration; no maintenance preconditions may be bypassed.
+
+
+## Explicit interruption reconciliation (development)
+
+The read-only interruption-plan and native-interruption-plan commands expose
+a bounded assessment. Reconciliation is deliberately not part of a scheduled
+recovery cycle. Each mutation requires an explicit exact identity and a review
+hash derived from the local database path, complete target row and retained
+evidence. The hash is a stale-review precondition, not cryptographic authority.
+The assessment is repeated under BEGIN IMMEDIATE before any audit or lifecycle
+write. No schema is created on a refused preview or stale apply.
+
+    python $n reconcile monitor TASK_ID
+    python $n reconcile monitor TASK_ID --apply --expect REVIEW_HASH
+    python $n reconcile native SESSION_ID
+    python $n reconcile native SESSION_ID --apply --expect REVIEW_HASH
+
+Monitor reconciliation is limited to unsettled ordinary/owned monitors with
+positively departed worker identity and either a positively departed child or
+a starting record with no child identity ever registered. Unknown/access-denied
+identity and live processes are refused; detached queue requests require their
+existing specialized recovery. Missing child registration is not proof that
+no launch or provider dispatch occurred. Close only the monitor observation as
+monitor_interrupted, with unknown provider outcome and no invented exit code.
+A previously committed final cooperative owner receipt may instead recover
+its actual terminal state and local exit using the same classification as the
+original supervisor. An observed-but-unverified control frame never qualifies.
+Contradictory terminal records or inconsistent cooperative proof are refused.
+
+The apply transaction creates an additive monitor_reconciliations receipt,
+inserts a muted retrospective event with a distinct reconciled key, and
+closes the monitor. No toast is sent or retried. The receipt preserves the
+previous state, review hash, observed identities and evidence class. Existing
+native/queue/cooperative evidence is not removed or rewritten. Concurrent
+applies have one winner; a repeat or stale review is refused. Reconciled and
+cooperative task records are excluded from retention candidates.
+
+Native repair is narrower. Only an active stable-turn record with exactly one
+retained mapping for its current token/sequence and exactly one already-stored
+terminal event for that sequence, with the same observation stamp as the row's
+last update, can be repaired. The atomic transaction changes only the active
+flag and adds a native_reconciliations receipt. Deduplication history, sequence,
+timestamps, next-mute and prior delivery claims stay intact. This is correction
+of an inconsistent persisted observation, not new proof of session/process
+liveness. A subsequent turn is never retired by a stale review. An active flag
+without exact current terminal evidence is not eligible regardless of age.
+
+The existing Copilot sessionEnd hook accepts error/abort/timeout outcomes,
+but the provider also documents normal complete and user_exit reasons. Its
+session-level payload carries a session identifier and timestamp, not a turn
+identity. A future adapter-specific session-incarnation protocol needs
+qualification before interpreting such events as closure of an outstanding
+turn, especially across resume or delayed hook delivery. Do not synthesize
+a terminal event to clear a maintenance gate.
+Reference: https://docs.github.com/en/copilot/reference/hooks-reference#sessionend--sessionend
+
+Neither reconciliation operation establishes external quiescence. Bootstrap
+migration still requires a genuine maintenance window, all other admission
+guards and explicit operator confirmation. Historical unresolved native rows
+without exact evidence remain blockers; no automatic force-settlement,
+provider cancellation, prompt replay or process termination occurs.

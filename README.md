@@ -75,6 +75,24 @@ termination and cleanup. This interface is not intended for persistent
 sessions, tool-using coding workloads, or forwarding the agent answer.
 See [architecture](docs/architecture.md#restricted-cooperative-acpx-turns-development).
 
+### Explicit interruption reconciliation (development)
+
+Preview lost monitor records and native lifecycle inconsistencies before
+reconciling an exact reviewed snapshot.
+
+    python $n interruption-plan
+    python $n native-interruption-plan
+    python $n reconcile monitor TASK_ID
+    python $n reconcile monitor TASK_ID --apply --expect REVIEW_HASH
+    python $n reconcile native SESSION_ID
+    python $n reconcile native SESSION_ID --apply --expect REVIEW_HASH
+
+Reconciliation closes an abandoned monitoring record, not an external
+provider session. Native repair requires already-persisted exact current-turn
+terminal evidence. Live or uncertain identities, stale snapshots and
+ambiguous native records are refused. No replay or new toast is sent.
+See [architecture](docs/architecture.md#explicit-interruption-reconciliation-development).
+
 ## Requirements
 
 - Windows 11 x64 (Windows Server 2022 and 2025 pass automated tests only)

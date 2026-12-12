@@ -301,6 +301,9 @@ def status(a):
         rows=[dict(r) for r in db.execute("SELECT * FROM native_sessions ORDER BY updated DESC LIMIT ?",(max(1,min(500,a.limit)),))]
         for r in rows:
             r["enabled"]=policy_enabled(db,r["agent"],r["id"]) and not r["next_mute"]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='native_reconciliations' AND type='table'").fetchone():
+                receipt=db.execute("SELECT * FROM native_reconciliations WHERE session_id=? AND sequence=?",(r["id"],r["sequence"])).fetchone()
+                if receipt is not None:r["reconciliation"]=dict(receipt)
             r["events"]=[dict(e) for e in db.execute("SELECT turn,kind,observed,delivery,duration FROM native_events WHERE session=? ORDER BY observed DESC LIMIT 20",(r["id"],))]
         prefs=[dict(r) for r in db.execute("SELECT * FROM notification_preferences")]
     print(json.dumps({"sessions":rows,"preferences":prefs},ensure_ascii=True))

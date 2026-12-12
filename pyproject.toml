@@ -1,6 +1,6 @@
 [project]
 name = "agent-notifier"
-version = "0.8.2.dev5"
+version = "0.8.2.dev6"
 description = "Local-first Windows notifications for AI coding agents"
 requires-python = ">=3.12"
 dependencies = []
