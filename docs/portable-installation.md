@@ -351,3 +351,15 @@ across upgrades and rollback. Keep these notices with copies of the project.
 The trusted standalone verifier retains support for the original format-1
 v0.6.0-rc.1 release inventory; use that release's own installer for its old
 archive. Do not overwrite or relabel previously published assets.
+
+
+## Extended ACPX bridge inventory (format 3)
+
+The development format-3 ZIP uses a fixed allowlist consisting of format 2's
+files plus bin/agent_notify_acpx.mjs and scripts/migrate_bootstrap.py. The
+verifier checks every member, checksum, source identity and required legal
+notice. Fresh installation supports the extended runtime manifest; upgrading
+the known old bootstrap requires the explicit maintenance procedure in
+[versioned runtime management](versioned-runtime.md#extended-payload-inventory-and-bootstrap-migration).
+The old releases remain selectable through the compatible helper. This
+inventory work alone does not activate a provider-cancellation interface.

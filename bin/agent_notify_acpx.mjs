@@ -107,7 +107,7 @@ try {
   await mkdir(stateDir);
   let argv;
   if (adapter === "fixture") {
-    argv = [process.execPath, join(here, "fixture.mjs")];
+    argv = [process.execPath, resolve(here, "../experiments/acpx-turn-cancellation/fixture.mjs")];
   } else {
     const installed = api.createAgentRegistry().inspect("copilot");
     if (installed?.launch?.kind !== "installed") throw new Error("installed adapter required");

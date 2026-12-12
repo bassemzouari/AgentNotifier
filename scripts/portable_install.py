@@ -45,6 +45,7 @@ LEGACY_FILES = (
 # remains independently verifiable under its original exact inventory.
 LEGAL_FILES = ("LICENSE", "NOTICE")
 FILES = LEGACY_FILES + LEGAL_FILES
+BRIDGE_FILES = FILES + ("bin/agent_notify_acpx.mjs", "scripts/migrate_bootstrap.py")
 
 
 def archive_inventory(format_number, version):
@@ -54,6 +55,8 @@ def archive_inventory(format_number, version):
         return LEGACY_FILES
     if format_number == 2:
         return FILES
+    if format_number == 3:
+        return BRIDGE_FILES
     raise store.StoreError("Unsupported distribution format or version")
 
 
@@ -61,13 +64,13 @@ def verify_bundle(source: Path):
     source = store.safe(source)
     obj = store.read_json(source / MANIFEST)
     if (set(obj) != {"format", "version", "commit", "platform", "files"}
-            or type(obj["format"]) is not int or obj["format"] != 2
+            or type(obj["format"]) is not int or obj["format"] not in (2,3)
             or obj["platform"] != "windows-x64"
             or not isinstance(obj["commit"], str)
             or not re.fullmatch(r"[0-9a-f]{40}", obj["commit"])):
         raise store.StoreError("Invalid distribution metadata")
     store.version_name(obj["version"])
-    store.validate_hashes(source, FILES, obj["files"])
+    store.validate_hashes(source, archive_inventory(obj["format"], obj["version"]), obj["files"])
     return obj
 
 
@@ -111,11 +114,12 @@ def verified_snapshot(source):
     manifest = verify_bundle(source)
     with tempfile.TemporaryDirectory(prefix="agent-notifier-verified-") as directory:
         snapshot = Path(directory)
-        for name in FILES:
+        names = archive_inventory(manifest["format"], manifest["version"])
+        for name in names:
             target = snapshot / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(store.safe(source / name), target)
-        store.validate_hashes(snapshot, FILES, manifest["files"])
+        store.validate_hashes(snapshot, names, manifest["files"])
         yield snapshot, manifest
 
 
@@ -172,7 +176,7 @@ def install(root, source=SOURCE):
             candidate = temp / "runtime"
             manager.initialize(candidate, snapshot)
             preserve_legal(candidate, snapshot, manifest)
-            manager.stage(candidate, proposal["version"], snapshot)
+            manager.stage(candidate, proposal["version"], snapshot, release_format=manifest["format"]-1)
             manager.activate(candidate, proposal["version"], 0)
             bootstrap_matches(candidate, snapshot)
             store.active_release(candidate)
@@ -189,7 +193,7 @@ def stage(root, source=SOURCE):
         if proposal["operation"] != "stage":
             raise store.StoreError("No existing managed runtime; use install")
         preserve_legal(root, snapshot, manifest)
-        result = manager.stage(root, proposal["version"], snapshot)
+        result = manager.stage(root, proposal["version"], snapshot, release_format=manifest["format"]-1)
         return {**result, "activated": False, "current": store.pointer(root)["current"]}
 
 
@@ -393,11 +397,11 @@ def _archive_fingerprint(root):
     versions=set()
     for entry in releases.iterdir():
         name=store.version_name(entry.name)
-        store.verify_release(root,name)
+        _, manifest=store.verify_release(root,name)
         versions.add(name)
         dirs.update({"releases/"+name,"releases/"+name+"/bin","legal/"+name})
         files.add("releases/"+name+"/manifest.json")
-        files.update("releases/"+name+"/bin/"+n for n in store.FILES)
+        files.update("releases/"+name+"/bin/"+n for n in store.release_inventory(manifest["format"]))
         files.update("legal/"+name+"/"+n for n in LEGAL_FILES)
     if pointer["current"] not in versions or (pointer["previous"] is not None and pointer["previous"] not in versions):
         raise store.StoreError("Activation pointer references absent release")

@@ -28,7 +28,7 @@ target from names, timestamps or the latest active request.
   cooperative cancellation and a turn that deliberately ignores cancel.
 - `qualify.mjs`: four turn-scope cases, including queued and stale turns.
 - `qualify-live.mjs`: optional text-only live Copilot runtime probe.
-- `bridge.mjs`: experimental one-admission bridge with exact request identity,
+- `bin/agent_notify_acpx.mjs`: experimental one-admission bridge with exact request identity,
   private stdin control and sanitized NDJSON receipts. Uses only supported
   exported runtime methods. A successful cancel receipt acknowledges a request,
   not completion. An actual provider cancellation requires both the canonical
@@ -90,9 +90,10 @@ request state machine must distinguish graceful requests, force authorization,
 expiry, completion races and lost ownership. Use bounded control/observation
 waits without imposing a default execution deadline. Retain the old modes.
 
-The installed runtime/bootstrap validates an exact three-file release payload.
-Adding a bridge file requires an explicit compatible manifest/inventory migration
-and version-aware rollback, not a silent extra file or weakening validation.
-Run exact-package installation and activation tests, crash and force-race
-qualification, full local/hosted regression, and independent review before
-deployment. The experiments themselves are not in the distributed inventory.
+The extended runtime format now provides an explicit four-file inventory and
+journaled bootstrap migration. See [runtime management](../../docs/versioned-runtime.md).
+The single shared bridge module lives in bin/agent_notify_acpx.mjs; the source
+checkout's fixture adapter is not part of the portable package. The experiment
+host and tests are not distributed. Production registry integration, exact
+package acceptance, crash/force-race qualification and release gates remain
+separate requirements.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add strict extended runtime inventory and format-3 distribution support for the experimental ACPX bridge. Explicit journaled bootstrap migration preserves legacy release rollback and refuses unexpected bytes or unsettled work.
+
 - Add opt-in headless native local execution trees with creation-time Windows Job Object ownership, exact-task forced cancellation requests, observed descendant cleanup and conservative interruption reporting. Redirected output only; no persistent ACPX or attached-process termination.
 
 - Preserve attached task identity and unsettled state when the monitor is interrupted or its wait fails. Deduplicate interruption events and report unknown child liveness explicitly.
@@ -150,7 +152,7 @@ Private portable distribution candidate. Not a stable or public release.
 - Reject delayed events for previously observed stable turn identities.
 - Add fixture-only installer, ACL, process locking and lifecycle regressions.
 
-## 0.1.0 — source baseline
+## 0.1.0 â€” source baseline
 
 - Extract the existing local notification engine and verified OpenCode template.
 - Isolate test state and add a repeatable Windows helper build.

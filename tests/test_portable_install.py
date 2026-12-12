@@ -145,6 +145,25 @@ class PortableTests(unittest.TestCase):
                 p.plan(self.root, self.source)
         self.assertFalse(self.root.exists())
 
+    def test_format3_install_validates_extended_payload(self):
+        for name in set(p.BRIDGE_FILES)-set(p.FILES):
+            dest=self.source/name
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(REPO/name,dest)
+        s.atomic_json(self.source/p.MANIFEST,{
+            "format":3,"version":"0.8.2-dev.3","commit":"a"*40,
+            "platform":"windows-x64",
+            "files":{name:s.hash_file(self.source/name) for name in p.BRIDGE_FILES}})
+        self.install()
+        release,manifest=s.verify_release(self.root,"0.8.2-dev.3")
+        self.assertEqual(manifest["format"],2)
+        self.assertEqual(set(manifest["files"]),set(s.BRIDGE_FILES))
+        self.assertEqual((release/"bin/agent_notify_acpx.mjs").read_bytes(),
+                         (REPO/"bin/agent_notify_acpx.mjs").read_bytes())
+        q=subprocess.run([sys.executable,str(self.root/"bin/agent-notify.py"),"doctor"],
+                         capture_output=True,text=True,timeout=20)
+        self.assertEqual(q.returncode,0,q.stderr)
+
     def test_manifest_refuses_extra_or_missing_inventory(self):
         metadata = s.read_json(self.source / p.MANIFEST)
         metadata["files"]["private.db"] = "0"*64

@@ -109,6 +109,19 @@ class VerifyArchiveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             v.verify(self.path,self.build())
 
+    def test_extended_inventory_and_legacy_format_are_distinct(self):
+        for name in set(v.portable.BRIDGE_FILES)-set(v.portable.FILES):
+            self.files[name]=b"bridge fixture"
+        self.manifest["files"]={n:hashlib.sha256(b).hexdigest() for n,b in self.files.items()}
+        with self.assertRaises(ValueError):
+            v.verify(self.path,self.build())
+        self.manifest["format"]=3
+        self.assertTrue(v.verify(self.path,self.build())["verified"])
+        del self.files["bin/agent_notify_acpx.mjs"]
+        del self.manifest["files"]["bin/agent_notify_acpx.mjs"]
+        with self.assertRaises(ValueError):
+            v.verify(self.path,self.build())
+
     def test_version_normalization(self):
         self.assertEqual(v.version_metadata("1.0.0"),"1.0.0")
         self.assertEqual(v.version_metadata("0.7.0-dev.2"),"0.7.0.dev2")

@@ -45,7 +45,7 @@ def host(a):
             if a.adapter == "copilot" else
             "ignore_cancel" if a.scenario in ("force", "no_escalation") else
             "fast" if a.scenario == "natural" else "slow")
-    p = subprocess.Popen([node, str(HERE / "bridge.mjs"), a.package, a.root, a.adapter],
+    p = subprocess.Popen([node, str(REPO / "bin/agent_notify_acpx.mjs"), a.package, a.root, a.adapter],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
                          errors="strict", bufsize=1)
